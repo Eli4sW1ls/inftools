@@ -39,28 +39,59 @@ def store_txt(
         ('vel', 'i1')
     ]
 
+    # path folders load/<pn>; symlinked ones (paths sharing data with an
+    # earlier path) are stored as soft links to the group of their target
+    path_dirs = sorted((p for p in path.iterdir() if p.name.isdigit()), key=lambda p: int(p.name))
+    real_dirs = [p for p in path_dirs if not p.is_symlink()]
+    link_dirs = [p for p in path_dirs if p.is_symlink()]
+    load_dir = path.resolve()
+
+    def is_soft_link(h5, pn):
+        return isinstance(h5.get(pn, getlink=True), h5py.SoftLink)
+
+    def save_file(h5, pn, fname, dtype, ttype):
+        arr = np.genfromtxt(
+            fname,
+            invalid_raise=False,
+            encoding="utf-8",
+            dtype = dtype,
+        )
+        if is_soft_link(h5, pn):
+            del h5[pn]
+        grp = h5.require_group(pn)
+        if ttype in grp:
+            del grp[ttype]
+        grp.create_dataset(
+            ttype,
+            data=arr,
+            compression="gzip",
+            chunks=True,
+        )
+
     with h5py.File(filename, "a") as h5:
         for save, ttype in types:
             if not save:
                 continue
             dtype = dtype_traj if "traj" in ttype else np.float64
-            tfiles = path.rglob(ttype)
-            for idx, fname in enumerate(sorted(tfiles, key=lambda p: int(p.parent.name))):
-                arr = np.genfromtxt(
-                    fname,
-                    invalid_raise=False,
-                    encoding="utf-8",
-                    dtype = dtype,
-                )
-
-                pn = fname.parent.name
-                grp = h5.require_group(f"{pn}")
-                if ttype in grp:
-                    del grp[ttype]
-                grp.create_dataset(
-                    ttype,
-                    data=arr,
-                    compression="gzip",
-                    chunks=True,
-                )
-            print(f"saved {idx} {ttype} files")
+            n_saved = 0
+            for pdir in real_dirs:
+                if (pdir / ttype).is_file():
+                    save_file(h5, pdir.name, pdir / ttype, dtype, ttype)
+                    n_saved += 1
+            n_linked = 0
+            for pdir in link_dirs:
+                if not (pdir / ttype).is_file():
+                    continue
+                target = pdir.resolve()
+                existing = h5.get(pdir.name, getlink=True)
+                if (target.parent == load_dir and f"{target.name}/{ttype}" in h5
+                        and not isinstance(existing, h5py.HardLink)):
+                    if existing is not None:
+                        del h5[pdir.name]
+                    h5[pdir.name] = h5py.SoftLink(f"/{target.name}")
+                    n_linked += 1
+                else:
+                    # target outside load/, not archived, or a copy stored earlier: store a copy
+                    save_file(h5, pdir.name, pdir / ttype, dtype, ttype)
+                    n_saved += 1
+            print(f"saved {n_saved} {ttype} files, {n_linked} symlinked paths as soft links")
