@@ -285,7 +285,7 @@ def main():
     expl = {}
     for key in keys:
         feat = feats[key]
-        names = [c for c in feat.columns if "@" in c or c.endswith("_win")
+        names = [c for c in feat.columns if "@" in c or c.endswith(("_win", "_seg"))
                  or c in ("t_since_prev_intf", START_PROXY)]
         good = feat[names].notna().all(1)
         feat = feat[good].reset_index(drop=True)

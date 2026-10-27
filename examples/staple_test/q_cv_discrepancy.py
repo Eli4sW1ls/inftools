@@ -94,6 +94,14 @@ def load_path_table(data_dir, nskip):
     data[data == "----"] = "0.0"
     path_f = data[:, 5:5 + n].astype(float)
     path_w = data[:, 5 + n:5 + 2 * n].astype(float)
+    # a path with frac > 0 but weight 0 (seen after a restart) gives f/w = inf, which sets
+    # the normalisation of that ensemble to ~0 and every other path's weight with it
+    bad = (path_f > 0) & (path_w <= 0)
+    if bad.any():
+        for r, e in zip(*np.nonzero(bad)):
+            print(f"warning: path {data[r, 0]} ({data[r, 4]}) has frac {path_f[r, e]:.3g} but weight "
+                  f"{path_w[r, e]} in ensemble {e}; dropped from that ensemble")
+        path_f[bad] = 0.0
 
     # weight_k = path_f / min(path_w, 1) * sum(path_f) / sum(path_f / path_w)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -167,9 +175,33 @@ def group_label(members):
 # --------------------------------------------------------------------------- #
 # order.txt loading and features
 # --------------------------------------------------------------------------- #
+def infer_vel_sign(order):
+    """Time direction of each frame (-1 backward-integrated, +1 forward) from the data.
+
+    A shooting move integrates the part before the shooting point backward in time with
+    reversed velocities, and order.txt stores vz as integrated, so vz has the wrong sign
+    there (traj.txt has this as the 'vel' column, -1 ... -1 +1 ... +1). Without traj.txt
+    the single change point is the one that best aligns vz with dlambda/dt.
+    """
+    agree = np.concatenate([[0.0], np.diff(order[:, 0]) * order[1:, 3]])
+    c = np.concatenate([[0.0], np.cumsum(agree)])
+    t = int(np.argmax(c[-1] - 2 * c))   # frames < t backward
+    return np.where(np.arange(len(order)) < t, -1.0, 1.0)
+
+
 def read_order(path):
-    arr = pd.read_csv(path, sep=r"\s+", comment="#", header=None).values
-    return arr[:, 1:].astype(np.float32)
+    """order.txt columns 1: (lambda, theta, nwater, vz, x, y, box_x), vz in the path's time direction."""
+    arr = pd.read_csv(path, sep=r"\s+", comment="#", header=None).values[:, 1:].astype(np.float32)
+    traj = pathlib.Path(path).with_name("traj.txt")
+    vel = None
+    if traj.exists():
+        vel = pd.read_csv(traj, sep=r"\s+", comment="#", header=None).values[:, 3].astype(np.float32)
+        if len(vel) != len(arr):
+            vel = None
+    if vel is None:
+        vel = infer_vel_sign(arr)
+    arr[:, 3] *= vel
+    return arr
 
 
 def load_orders(load_dir, pnrs, cache_file, workers=16):
@@ -229,6 +261,13 @@ def path_features(order, lam_start, lam_cross, lam_prev, window, frame_dt):
     below_prev = np.nonzero(op[:c] < lam_prev)[0]
     # time since the path was last below lambda_{k-2}: how directly it arrives
     feats["t_since_prev_intf"] = (c - below_prev[-1]) * frame_dt if len(below_prev) else np.nan
+    # CVs averaged over the last approach lambda_{k-2} -> lambda_{k-1}: the same lambda
+    # segment for every start interface (unlike _win, whose length is cut short by the
+    # start turn for a = k-2)
+    for col, name in enumerate(CV_NAMES[1:], start=1):
+        if col >= order.shape[1]:
+            break
+        feats[f"{name}_seg"] = order[below_prev[-1]:c + 1, col].mean() if len(below_prev) else np.nan
     # travel time from the start turn (last time below lambda_a) to the crossing
     feats["t_from_start_intf"] = (c - last_below_start) * frame_dt
     return feats
@@ -678,7 +717,7 @@ def main():
         print("warning: some 'successful' paths have minop > lambda_k")
 
     # ---- 2. order.txt and features ---------------------------------------- #
-    cache_file = outdir / f"orders_cache_nskip{args.nskip}.npz"
+    cache_file = outdir / f"orders_cache_nskip{args.nskip}_vzfix.npz"
     orders = load_orders(data_dir / "load", part["pnr"].tolist(), cache_file)
     feat_rows = []
     for _, row in part.iterrows():
@@ -690,7 +729,7 @@ def main():
             continue
         feat_rows.append({**row.to_dict(), **f})
     feat = pd.DataFrame(feat_rows)
-    features = [c for c in feat.columns if "@" in c or c.endswith("_win")
+    features = [c for c in feat.columns if "@" in c or c.endswith(("_win", "_seg"))
                 or c in ("t_since_prev_intf", "t_from_start_intf")]
     feat.to_csv(outdir / "participating_paths_features.csv", index=False)
 
