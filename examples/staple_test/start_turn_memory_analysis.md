@@ -5,7 +5,7 @@ crossing probabilities q[i, k] of the P2C6 coarse-grained permeation system, and
 collective variables (CVs) that explain it. All scripts live in `examples/staple_test/`.
 
 Data: `infstapletis` on 172.18.15.42 (`DEFAULT_DATA_DIR` in `q_cv_discrepancy.py`),
-203 326 path rows (all used, nskip = 0), 16 interfaces
+203 326 path rows (all used, nskip = 0), 16 interfaces (Sec. 1–8.1; update with 244 911 rows and the head-group defect on 2330 paths in Sec. 8.2)
 λ = [−24, −23.15, −21.15, −18, −13, −10.5, −8.6, −3.5, 0, 3.5, 8.6, 10.5, 13, 18, 21.15, 24] Å.
 
 ---
@@ -331,3 +331,123 @@ Run from `examples/staple_test/` with the conda env (`~/anaconda3/envs/test/bin/
     python q_startturn_scan.py            # ~40 min first time (reads ~161k order/traj files), then cached
     python q_start_clusters.py
     PYTHONPATH=../..:. python fig_k12_hydration.py   # needs inftools importable (block errors)
+
+---
+
+## 8. Head-group defect at the crossing (new trajectories, `crossing_defect_features.py`)
+
+After the restart, xtc (all atoms, 2 ps) and, for part of the paths, trr (0.2 ps) are kept in
+load/. For the 303 new fw k = 12 paths, the frame at the λ11 crossing was analysed with
+periodic boundaries (exact trr frame for 197 paths, nearest xtc frame otherwise; mean offset
+0.7 ps). Features: n_w (PBC), shell water linked to interfacial water (W-W < 6 Å up to
+|z| ≥ 16 Å), finger size (connected W inside the hydrophobic region), and the **local PO4
+shift**: mean height of the permeant-leaflet phosphates within 10 Å laterally minus the
+leaflet mean (negative = pulled towards the centre).
+
+| feature | start turn | other starts | SMD ± err | AUC(success) in other starts | explained (standardization) |
+|---|---|---|---|---|---|
+| **PO4 shift (Å)** | **−1.58** | **+0.16** | **−1.38 ± 0.20** | **0.31** | **+92 % ± 37 %** |
+| n_w (PBC) | 0.46 | 0.14 | +0.80 ± 0.31 | 0.50 | 0 % |
+| water finger size | 0.66 | 0.15 | +0.97 ± 0.38 | 0.48 | 0 % |
+| linked to interface | 0.31 | 0.11 | +0.64 ± 0.27 | 0.52 | +9 % ± 15 % |
+
+Δq in this sample = +0.255 ± 0.149 (n_eff 80 / 38). Logistic: PO4 shift alone 84 % ± 54 %,
+with n_w 77 % ± 55 %. Unweighted and trr-only subsets give the same picture. Success per
+quartile of PO4 shift (unweighted): start turn 0.78 / 0.84 / 0.73 / 0.50, other starts
+0.50 (n = 4) / 0.77 / 0.69 / 0.36; at equal PO4 shift the start-turn excess largely
+disappears. The PO4 shift correlates only weakly with n_w (r = −0.24) and is a slow
+variable (r = 0.95 between the exact and the ~0.7 ps-offset xtc frame, vs 0.65 for n_w).
+
+**Interpretation (tentative, small sample, newest part of the chain only):** the hidden
+variable behind the start-turn memory at k = 12 is most likely a local head-group
+depression (membrane defect) left by the start turn. n_w is a fast, noisy correlate of it,
+which explains why n_w gets the sign right but only ~half the size. To test this on the full
+statistics, the PO4 shift has to be recorded as a CV in order.txt (OP.py) for all paths.
+
+### 8.1 Update with 592 paths (load/ up to pnr 213700)
+
+`xtc_inventory.py` + `crossing_defect_features.py` (incremental cache; 201 exact trr frames,
+391 nearest xtc frames, mean offset 0.66 ps). Discrete counts (n_w, finger, linked) are now
+standardized on their exact values (0, 1, 2, ≥3); the earlier quantile bins merged n_w = 0
+and 1 (0 % artefact). `quantile_bins` now gives a point mass its own bin (λ map: fw 12 51 %,
+bw 4 39 %, previously 50 % / 36 %).
+
+| feature | start turn | other starts | SMD ± err | AUC(success) other | explained (standardization) |
+|---|---|---|---|---|---|
+| **PO4 shift (Å)** | **−1.41** | **−0.06** | **−1.06 ± 0.21** | **0.33** | **+78 % ± 49 %** |
+| n_w (PBC) | 0.42 | 0.27 | +0.30 ± 0.27 | 0.59 | +8 % ± 13 % |
+| water finger size | 0.63 | 0.31 | +0.45 ± 0.28 | 0.56 | +10 % ± 20 % |
+| linked to interface | 0.28 | 0.20 | +0.20 ± 0.23 | 0.54 | +5 % ± 13 % |
+
+Δq = +0.180 ± 0.129 (n_eff 150 / 78). Logistic: PO4 85 % ± 56 %, n_w 14 % ± 10 %,
+PO4 + n_w 82 % ± 52 %. The 288 paths added since the first analysis reproduce the pattern
+independently (PO4 −1.39 vs +0.07 Å; success by PO4 quartile deep→flat: start turn
+0.78/0.68/0.62/0.59, other 0.71/0.54/0.44/0.32).
+
+Frame figures (`fig_po4_frames.py`): best pairs found by `po4_pair_candidates.csv` (all
+i = 10 paths with trr; same n_w at the crossing; turn depth within 1.5 Å):
+* `po4_frames_dry/`: 207910 (success) vs 205888 (failure), both dry (n_w = 0): PO4
+  −3.5/−3.9/−3.3 Å vs +1.2/+0.6/+0.8 Å at tip/crossing/λ12-or-turn-back. Largest persistent
+  contrast; shows the PO4 effect without water.
+* `po4_frames_matched/`: 207772 (success) vs 204587 (failure), matched at the turn tip
+  (λ 8.2 / 8.1 Å, PO4 −0.6 / −1.7 Å, n_w 1): the contrast develops on the approach
+  (crossing −3.2 vs +0.3 Å).
+* `po4_frames/`: 207772 vs 207324 (first pair).
+
+### 8.2 Update with 244 911 paths (2026-11-03)
+
+The run continued to pnr 244 937 (infretis_data.txt 244 911 rows, +41 585 since Sec. 1–7).
+`q_startturn_scan.py` read the 32 778 new order.txt files (features of older paths come from
+the cache, their order.txt files are no longer in load/); `inft error_analysis_staple -i 50`
+regenerated `qmat_block_errors_50.txt` (old files kept as `*_1014.*` in the data dir).
+
+**Scan over all steps** (`q_startturn_scan/startturn_summary.csv`): Δq > 0 in 26 of 26 steps
+(was 25), BH q < 0.01 in 8 (was 10; fw 10 and fw 13 now at 0.020 and 0.015; fw 6, bw 2,
+bw 5, bw 6 moved from ≈ 0.04 to 0.012–0.020). Non-adjacent starts stay uniform
+(rest χ²/df mean 0.97, max 2.27).
+
+| fw k = 12 (block errors, `fig_k12_hydration.py`) | 203 k paths | 245 k paths |
+|---|---|---|
+| q[10,12] / q[≤9,12] | 0.639 / 0.514 | 0.644 ± 0.008 / 0.516 ± 0.009 |
+| Δq | +0.125 ± 0.010 | +0.128 ± 0.009 |
+| n_w at λ11 crossing, start turn / other | 0.699 / 0.337 | 0.682 ± 0.027 / 0.345 ± 0.015 (ratio 1.98) |
+| bw k = 4 Δq | +0.134 | +0.123 |
+| explained by ⟨n_w⟩_seg (scan), fw 12 / bw 4 | 52 % / 36 % | 44 % / 39 % |
+
+**Old vs new paths separately** (split at row 203 326 = pnr 203 338; iid bootstrap errors;
+explained = direct standardization on n_w@cross ∈ {0, 1, 2, ≥3}):
+
+| subset | fw 12 Δq | n_w turn / other | explained by n_w | bw 4 Δq |
+|---|---|---|---|---|
+| old (12 173 paths) | +0.125 ± 0.014 | 0.70 / 0.34 | 38 % ± 6 % | +0.134 ± 0.015 |
+| new (2 311 paths) | +0.142 ± 0.030 | 0.59 / 0.39 | 9 % ± 7 % | +0.067 ± 0.033 |
+
+The start-turn Δq at k = 12 reproduces in the new paths alone, but their hydration excess is
+smaller and explains little of it. The new subset spans about one block length (~40 k paths,
+Sec. 5.9), so with block errors the change in the n_w share is ~1.5σ: suggestive only.
+
+**Head-group defect, 2330 paths** (`crossing_defect_features.py`, run on the workstation in
+`~/defect_run/`; 202 exact trr frames, 2128 nearest xtc frames, mean offset 0.69 ps; previous
+results kept as `q_startturn_scan/crossing_defect_fw_k12*_1028.csv`). Δq = +0.144 ± 0.032
+(n_eff 645 / 369).
+
+| feature | start turn | other starts | SMD ± err | AUC(success) other | explained (standardization) |
+|---|---|---|---|---|---|
+| **PO4 shift (Å)** | **−1.23** | **−0.12** | **−0.79 ± 0.09** | **0.39** | **+52 % ± 13 %** |
+| PO4 deepest (Å) | 16.62 | 18.07 | −0.73 ± 0.10 | 0.40 | +50 % ± 20 % |
+| n_w (PBC) | 0.45 | 0.32 | +0.24 ± 0.07 | 0.57 | +12 % ± 7 % |
+| water finger size | 0.63 | 0.35 | +0.34 ± 0.07 | 0.55 | +16 % ± 6 % |
+| linked to interface | 0.32 | 0.23 | +0.22 ± 0.08 | 0.55 | +10 % ± 4 % |
+
+Logistic: PO4 48 % ± 15 %, n_w 12 % ± 3 %, PO4 + n_w 48 % ± 15 %, all four 47 % ± 15 %.
+Exact vs nearest-xtc frame: r = 0.95 for the PO4 shift, 0.66 for n_w.
+
+**Conclusion:** with 4× the paths of Sec. 8.1 the PO4 shift is a firm result (9σ group
+difference, predictive of success within the other starts) and accounts for about half of
+Δq at k = 12; water features add nothing beyond it. The remaining half is not explained by
+any feature at a single frame. Next step: record the PO4 shift per frame in order.txt
+(the rewritten OP.py of CG_P2P5_StapleTIS already does).
+
+Caveat: `fig_k12_hydration_profile` needs order.txt of all paths; rerun from load/ only it
+used the paths still there (kept as `fig_k12_hydration_profile_loadonly_1103.*`), the
+original 203 k-path figure is unchanged. A full rerun needs an h5 fallback in `read_order`.

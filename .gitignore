@@ -143,5 +143,4 @@ tags
 test/simdata_dw/
 inftools/*.png
 *.npy
-examples/staple_test/q_*
-examples/staple_test/*.p*
+examples/staple_test/

@@ -68,7 +68,8 @@ DEFAULT_DATA_DIR = (
     "CG_P2C6_StapleTIS/infstapletis"
 )
 # Columns of order.txt after the time column (see OP.py: COM_Distance.calculate)
-CV_NAMES = ["op", "theta", "nwater", "vz", "x", "y", "box_x"]
+CV_NAMES = ["op", "theta", "nwater", "vz", "x", "y", "box_x",
+            "po4_shift", "po4_shift_far", "n_head", "n_wcore"]   # last four: OP.py since 2026-10-28
 # Group colors: first three slots of the validated categorical palette
 GROUP_COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4"]
 
