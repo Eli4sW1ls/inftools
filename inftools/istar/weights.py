@@ -977,6 +977,34 @@ def path_ensemble_weights(D: Dict):
     return weight_k, is_ens0
 
 
+def hop_cell_mask(n_int: int) -> np.ndarray:
+    """
+    used[ens, j, k]: cell (j, k) of ensemble ens enters the transition
+    probabilities of tistools' ``get_transition_probs_weights`` (the numerator
+    or denominator of some q[i][k]).
+
+    The path-length averages of a hop j -> k must come from the same paths as
+    its probability. In other ensembles a path can carry the same start and
+    end turns while its own turn lies inside the ensemble's window: in an
+    ensemble two interfaces up, an excursion A -> lambda_2 -> A has turns
+    (0, 0), but for the MSM it is [0->] -> turn at 2 -> [0-]. Pooling it into
+    the 0 -> 0 cell charges its whole length to the hop for excursions that
+    stay below lambda_1. On Wolfe-Quapp (paths of a few frames) that made
+    tau[0+] 0.5 frames (18%) too long and the flux 10% too low; brute-force MD
+    agrees with the restricted averages.
+    """
+    used = np.zeros((n_int, n_int, n_int), dtype=bool)
+    for i in range(n_int):
+        for k in range(n_int):
+            if i < k:                      # forward q[i][k]: ensembles i+1 .. k
+                for pe in range(i + 1, min(k, n_int - 1) + 1):
+                    used[pe, i, k - 1:] = True
+            elif i > k:                    # backward q[i][k]: ensembles k+2 .. i+1
+                for pe in range(k + 2, min(i + 1, n_int - 1) + 1):
+                    used[pe, i, :k + 2] = True
+    return used
+
+
 class PathTable:
     """
     Per-path arrays for vectorized iSTAR weight and tau matrices.
@@ -987,7 +1015,8 @@ class PathTable:
       first ``n_rows`` paths using only the first ``n_int`` interfaces
       (same cells as :func:`compute_weight_matrices_weights`);
     * ``tau_sums(n_rows)`` / ``tau_matrices(n_rows)`` give the weighted path
-      lengths over the same cells, for all interfaces. Only paths with a
+      lengths over the cells the transition probabilities use
+      (:func:`hop_cell_mask`), for all interfaces. Only paths with a
       computed tau (``has_tau``) enter, so a missing ``order.txt`` does not
       drag the averages towards zero.
 
@@ -1066,8 +1095,10 @@ class PathTable:
         w_e0 = self.weight_k[:n_rows][m_e0, 0]
         tsum3d[0][0, 0] = w_e0 @ self.taus[:n_rows][m_e0]
         tw3d[0][0, 0] = w_e0.sum()
+        used = hop_cell_mask(N)
         for ens, rows, jm, km, w in self._cells(n_rows, N):
-            h = self.has_tau[rows]
+            # only the cells the transition probabilities use (hop_cell_mask)
+            h = self.has_tau[rows] & used[ens, jm, km]
             np.add.at(tw3d[ens], (jm[h], km[h]), w[h])
             np.add.at(tsum3d[ens], (jm[h], km[h]), w[h, None] * self.taus[rows[h]])
         return tsum3d, tw3d
