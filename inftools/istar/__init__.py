@@ -11,6 +11,8 @@ tistools, adapted to infretis output (``infretis_data.txt`` +
 * :mod:`~inftools.istar.block_errors` -- recursive block errors (numpy only)
 * :mod:`~inftools.istar.memory`       -- memory analysis and plots via tistools
 * :mod:`~inftools.istar.wham`         -- WHAM on weight matrices and q-probabilities
+* :mod:`~inftools.istar.rpe`          -- reweighted path ensemble: hop weights, continuous
+  P_cross, conditional free energy and committor (numpy only)
 * :mod:`~inftools.istar.plots`        -- workflow figures
 * :mod:`~inftools.istar.report`       -- JSON / text report
 

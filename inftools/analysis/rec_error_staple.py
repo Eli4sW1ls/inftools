@@ -13,12 +13,18 @@ Outputs (in --outdir, default <simdir>):
   - pcross_runav.txt, qmat_runav.txt, pmat_runav.txt, rate_runav.txt
   - {pcross,qmat,pmat,rate}_block_errors_<interval>.{txt,png}
     (qmat/pmat as component_i_j, readable as q errors by the tistools memory plots)
+  - with --wham (staple RPE, inftools.istar.rpe; hops cached in rpe_hops.npz):
+    wham_{pcross,rate}_runav.txt, wham_{pcross,rate}_block_errors_<interval>.{txt,png},
+    wham_{pcurve,prob,committor}_runav.txt and _block_errors_<interval>.txt,
+    wham_pcurve_<interval>.txt (lambda, P_A, errors), wham_profile_<interval>.txt
+    (lambda, F, sigma_F, committor, sigma_committor) and wham_profiles_<interval>.png
 
 Usage:
     inft error_analysis_staple <simulation_dir> [options]
 
 Example:
     inft error_analysis_staple /path/to/infretis_sim --interval 100 --nskip 1000
+    inft error_analysis_staple /path/to/infretis_sim --interval 100 --wham --h5 archive.h5
 """
 
 import contextlib
@@ -106,6 +112,123 @@ def make_progress(cycles, stream=sys.stderr, min_dt=0.2, work=None, unit="steps"
     return progress
 
 
+def _finite_tail(arr):
+    """First row from which every later row is finite, plus the usual transient trim."""
+    arr = arr.reshape(len(arr), -1)
+    bad = np.flatnonzero(~np.all(np.isfinite(arr), axis=1))
+    start = bad[-1] + 1 if len(bad) else 0
+    return start + min(5, (len(arr) - start) // 1000)
+
+
+def _wham_block_errors(wres, cycles, interval, outdir, interfaces, pcross_msm, lambdas, edges,
+                       time_unit, log, verbose, echo):
+    """Block errors of the running RPE (WHAM) estimates; returns the files written."""
+    from tistools import write_plot_block_error
+    from inftools.istar.rpe import RPE_RATE_LABELS
+
+    print("Computing RPE (WHAM) block errors...", file=sys.stderr)
+    written = []
+    plateau = {}
+    for key in ("pcross", "rates", "pcurve", "prob", "committor"):
+        data = wres[key]
+        if data.shape[1] == 0:
+            continue
+        runav = data[_finite_tail(data):]
+        sizes = np.arange(1, len(runav) // 5 + 1, dtype=np.intp)
+        if len(sizes) == 0:
+            log(f"!! RPE {key}: only {len(runav)} finite running estimates, no block errors")
+            continue
+        err = compute_rel_errors_2d(runav, sizes)
+        plateau[key] = (runav[-1], plateau_error(err, sizes)[0])
+        name = f"wham_{'rate' if key == 'rates' else key}_block_errors_{interval}"
+        if key in ("pcross", "rates"):
+            with quiet(not verbose):
+                write_plot_block_error(str(outdir / name), runav, err, interval)
+            written.append(f"{name}.txt / .png")
+        else:
+            np.savetxt(outdir / f"{name}.txt", np.c_[sizes * interval, err],
+                       header="relative error per block length (in paths); one column per point")
+            written.append(f"{name}.txt")
+
+    interfaces = np.asarray(interfaces, dtype=float)
+    lines = ["", "    RPE (WHAM) Block Error Summary:", "    ---------------------------------------------------"]
+    if "pcross" in plateau:
+        P, rel = plateau["pcross"]
+        lines.append(f"    {'lambda':>10} {'P_A WHAM':>13} {'+- (rel)':>10} {'P_A MSM':>13} {'diff/err':>9}")
+        for lam, p, r, pm in zip(interfaces, P, rel, pcross_msm):
+            z = (p - pm) / (p * r) if r > 0 else 0.0
+            lines.append(f"    {lam:>10.5g} {p:>13.6e} {r * 100:>9.2f}% {pm:>13.6e} {z:>9.2f}")
+    if "rates" in plateau:
+        val, rel = plateau["rates"]
+        unit = "engine time units" if time_unit == 1.0 else f"engine time units x {time_unit:g}"
+        lines.append(f"    (MFPT/Rate/Flux: time in {unit}, from the RPE cycle time)")
+        lines += [f"    {lab:<12}: {v:>13.6e}  +- {v * r:.3e}  ({r * 100:.2f}%)"
+                  for lab, v, r in zip(RPE_RATE_LABELS, val, rel)]
+    if "pcurve" in plateau:
+        P, rel = plateau["pcurve"]
+        np.savetxt(outdir / f"wham_pcurve_{interval}.txt", np.c_[lambdas, P, rel, P * rel],
+                   header="continuous crossing probability from the RPE\nlambda P_A rel_err abs_err")
+        written.append(f"wham_pcurve_{interval}.txt")
+    if "prob" in plateau or "committor" in plateau:
+        x = 0.5 * (edges[1:] + edges[:-1])
+        nan = np.full(len(x), np.nan)
+        prob, sF = plateau.get("prob", (nan, nan))
+        q, rq = plateau.get("committor", (nan, nan))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            F = -np.log(prob / np.nanmax(prob))
+        np.savetxt(outdir / f"wham_profile_{interval}.txt", np.c_[x, F, sF, q, q * rq],
+                   header="RPE profiles between lambda_A and lambda_B (F in kT, error of F = relative error of the density)\n"
+                          "lambda F sigma_F committor sigma_committor")
+        written.append(f"wham_profile_{interval}.txt")
+        lines.append(f"    Free energy profile  : max sigma_F = {np.nanmax(sF):.3f} kT "
+                     f"(mean {np.nanmean(sF):.3f} kT over {len(x)} bins)")
+        lines.append(f"    Committor profile    : max sigma_q = {np.nanmax(q * rq):.4f} "
+                     f"(mean {np.nanmean(q * rq):.4f})")
+    _plot_wham_profiles(outdir / f"wham_profiles_{interval}.png", plateau, interfaces, lambdas, edges)
+    written.append(f"wham_profiles_{interval}.png")
+    text = "\n".join(lines) + "\n"
+    log(text)
+    if echo:
+        print(text)
+    return written
+
+
+def _plot_wham_profiles(fname, plateau, interfaces, lambdas, edges):
+    """P_A(lambda), F and committor with their block-error bands."""
+    import matplotlib.pyplot as plt
+
+    panels = [k for k in ("pcurve", "prob", "committor") if k in plateau]
+    fig, axes = plt.subplots(1, max(len(panels), 1), figsize=(4.2 * max(len(panels), 1), 3.4), squeeze=False)
+    for ax, key in zip(axes[0], panels):
+        val, rel = plateau[key]
+        if key == "pcurve":
+            x, y, dy = lambdas, val, val * rel
+            ax.set_yscale("log")
+            ax.set_ylabel(r"$P_A(\lambda)$")
+            if "pcross" in plateau:
+                P, r = plateau["pcross"]
+                ax.errorbar(interfaces, P, yerr=P * r, fmt="o", ms=3, color="k", label="interfaces")
+                ax.legend(frameon=False)
+        elif key == "prob":
+            x = 0.5 * (edges[1:] + edges[:-1])
+            with np.errstate(divide="ignore", invalid="ignore"):
+                y = -np.log(val / np.nanmax(val))
+            dy = rel
+            ax.set_ylabel(r"$F_A$ / kT")
+        else:
+            x = 0.5 * (edges[1:] + edges[:-1])
+            y, dy = val, val * rel
+            ax.set_ylabel("committor")
+        ax.plot(x, y, color="C0")
+        ax.fill_between(x, y - dy, y + dy, color="C0", alpha=0.3, lw=0)
+        for lam in interfaces:
+            ax.axvline(lam, color="0.85", lw=0.6, zorder=0)
+        ax.set_xlabel(r"$\lambda$")
+    fig.tight_layout()
+    fig.savefig(fname, dpi=150)
+    plt.close(fig)
+
+
 # =============================================================================
 # MAIN EXECUTION
 # =============================================================================
@@ -117,10 +240,13 @@ def error_analysis_staple(
     nskip: Annotated[int, typer.Option("--nskip", help="Number of initial path entries to skip (default: 0)")] = 0,
     interval: Annotated[int, typer.Option("-i", "--interval", help="Interval between running estimates in paths (default: 1). Cost grows as ~n_paths^2/interval.")] = 1,
     pathlengths: Annotated[bool, typer.Option("--pathlengths", help="Also compute running flux/MFPT/rate estimates (balanced tau1/tau2) from the path lengths in <load-dir>/<pnr>/order.txt")] = False,
-    load_dir: Annotated[Optional[str], typer.Option("--load-dir", help="Directory with one <pnr>/order.txt per path, used by --pathlengths (default: <simdir>/load)")] = None,
-    h5: Annotated[Optional[str], typer.Option("--h5", help="h5 archive with the order.txt of every path (`inft store_txt -order`), read instead of --load-dir (default: <simdir>/archive.h5 if there is no load dir)")] = None,
+    wham: Annotated[bool, typer.Option("--wham", help="Also compute running estimates and block errors of the staple RPE (WHAM over hop classes, inftools.istar.rpe): P_A at the interfaces, P_A(lambda), MFPT/rate/flux, conditional free energy and committor. Reads the order parameters like --pathlengths")] = False,
+    wham_npts: Annotated[int, typer.Option("--wham-npts", help="Number of lambda points between lambda_A and lambda_B for the continuous P_A(lambda) of --wham (0: off)")] = 50,
+    wham_bins: Annotated[int, typer.Option("--wham-bins", help="Number of order-parameter bins between lambda_A and lambda_B for the free energy and committor profiles of --wham (0: off)")] = 50,
+    load_dir: Annotated[Optional[str], typer.Option("--load-dir", help="Directory with one <pnr>/order.txt per path, used by --pathlengths and --wham (default: <simdir>/load)")] = None,
+    h5: Annotated[Optional[str], typer.Option("--h5", help="h5 archive with the order.txt of every path (`inft store_txt -order`), read instead of --load-dir (default: <simdir>/archive.h5 if it exists and --load-dir is not given)")] = None,
     time_unit: Annotated[float, typer.Option("--time-unit", help="Factor converting engine time units (timestep from infretis.toml) to the reported unit, e.g. 1e-12 for ps -> s (default: 1, report in engine time units)")] = 1.0,
-    recompute_taus: Annotated[bool, typer.Option("--recompute-taus", help="Ignore the cached per-path taus (<outdir>/path_taus.npz) and reread every order.txt")] = False,
+    recompute_taus: Annotated[bool, typer.Option("--recompute-taus", help="Ignore the per-path caches (<outdir>/path_taus.npz, <outdir>/rpe_hops.npz) and reread every order.txt")] = False,
     outdir: Annotated[Optional[str], typer.Option("--outdir", help="Directory to save running estimates, block errors and plots in (default: <simdir>)")] = None,
     output: Annotated[Optional[str], typer.Option("-o", "--output", help="Output file for the report (default: stdout)")] = None,
     verbose: Annotated[bool, typer.Option("-v", "--verbose", help="Do not suppress the (very chatty) output of the weight/tistools routines")] = False,
@@ -175,10 +301,12 @@ def error_analysis_staple(
     log(f"Output dir      : {outdir}")
     log(f"Interval        : {interval} paths")
     log(f"Skip from start : {nskip}")
-    if pathlengths:
-        load_dir = Path(load_dir).resolve() if load_dir else simdir / "load"
-        if h5 is None and not load_dir.is_dir() and (simdir / "archive.h5").exists():
+    time_fac = 1.0
+    if pathlengths or wham:
+        # the load folder usually only holds the paths still in use, the archive all of them
+        if h5 is None and load_dir is None and (simdir / "archive.h5").exists():
             h5 = str(simdir / "archive.h5")
+        load_dir = Path(load_dir).resolve() if load_dir else simdir / "load"
         if h5 is not None:
             h5 = Path(h5).resolve()
             if not h5.exists():
@@ -190,7 +318,7 @@ def error_analysis_staple(
                 print("Error: --h5 needs the h5py package", file=sys.stderr)
                 sys.exit(1)
         elif not load_dir.is_dir():
-            print(f"Error: Directory {load_dir} does not exist (needed for --pathlengths; or pass --h5)", file=sys.stderr)
+            print(f"Error: Directory {load_dir} does not exist (needed for --pathlengths / --wham; or pass --h5)", file=sys.stderr)
             sys.exit(1)
         engine = read_engine_settings(toml_file)
         time_fac = engine["timestep"] * engine["subcycles"] * time_unit
@@ -238,6 +366,36 @@ def error_analysis_staple(
         # lm1 correction of the [0-] times: running xi from the ptype counts
         xi_full = compute_xi_running(D) if lm1 is not None else None
 
+    hops = None
+    if wham:
+        from inftools.istar.rpe import extract_hops
+        if not pathlengths:
+            print(f"  loaded in {_fmt_time(time.time() - t_load)}", file=sys.stderr)
+        intf = np.asarray(weight_results['interfaces'], dtype=float)
+        wham_edges = np.linspace(intf[0], intf[-1], wham_bins + 1) if wham_bins > 0 else None
+        wham_lambdas = np.linspace(intf[0], intf[-1], wham_npts) if wham_npts > 0 else None
+        print("Extracting hops for the RPE (WHAM)...", file=sys.stderr)
+        t_hops = time.time()
+        hop_factory = None if quiet_progress else (
+            lambda pn: make_progress(pn, work=np.ones(len(pn)), unit="paths", label="pnr"))
+        hops = extract_hops(weight_results, load_dir=load_dir, h5_file=h5, edges=wham_edges,
+                            cache_file=outdir / "rpe_hops.npz", recompute=recompute_taus,
+                            progress_factory=hop_factory)
+        st = hops["stats"]
+        print(f"  hops done in {_fmt_time(time.time() - t_hops)} "
+              f"({st['cached']} cached, {st['read']} read)", file=sys.stderr)
+        log(f"RPE hops        : {len(hops['a'])} hops from {st['cached'] + st['read']} paths "
+            f"({st['cached']} from cache, {st['read']} read); {st['label10']} paths labelled 1 -> 0 "
+            f"use their 0 -> 1 twin")
+        if st['missing'] or st['nolabel']:
+            log(f"  !! {st['missing']} paths without order parameters and {st['nolabel']} whose "
+                f"label is not in the trajectory are left out of the RPE")
+        if st['missing'] > 0.01 * N_paths:
+            print(f"WARNING: {st['missing']} of {N_paths} paths have no order parameters in "
+                  f"{h5 if h5 is not None else load_dir}; the RPE (WHAM) estimates are meaningless. "
+                  f"Use the archive (--h5, `inft store_txt -order`).", file=sys.stderr)
+        xi_wham = compute_xi_running(D) if lm1 is not None else None
+
     nskip_arr = snapshot_rows(N_paths, interval)
     start_cyc = max(10, interval)
     n_snapshots = len(nskip_arr)
@@ -262,7 +420,7 @@ def error_analysis_staple(
         log(f"  (note: only {n_snapshots} estimates; block lengths sweep to {n_snapshots // 5}, "
             f"which may be too few to show a plateau)")
     log()
-    if pathlengths:
+    if pathlengths or wham:
         print(f"  {n_snapshots} running-estimate steps to go", file=sys.stderr)
     else:
         print(f"  loaded in {_fmt_time(time.time() - t_load)}; "
@@ -298,6 +456,33 @@ def error_analysis_staple(
             rate_cols = [x for i, lab in enumerate(RATE_LABELS) for x in (rate_stored[:, i], lab)]
             write_running_estimates(outdir / "rate_runav.txt", cycles, *rate_cols)
     written = list(runav_files) + (["rate_runav.txt"] if pathlengths else [])
+
+    if wham:
+        from inftools.istar.rpe import RPE_RATE_LABELS, running_rpe
+        print("Running RPE (WHAM) estimates...", file=sys.stderr)
+        t_w = time.time()
+        progress = None if quiet_progress else make_progress(nskip_arr)
+        wres = running_rpe(weight_results, hops, nskip_arr, lambdas=wham_lambdas,
+                           xi_running=xi_wham, time_fac=time_fac, progress=progress)
+        log(f"RPE (WHAM) running estimates completed in {_fmt_time(time.time() - t_w)}.")
+        with quiet(not verbose):
+            write_running_estimates(outdir / "wham_pcross_runav.txt", cycles, wres["pcross"], "Pcross_WHAM")
+            write_running_estimates(outdir / "wham_rate_runav.txt", cycles,
+                                    *[x for i, lab in enumerate(RPE_RATE_LABELS)
+                                      for x in (wres["rates"][:, i], lab)])
+        written += ["wham_pcross_runav.txt", "wham_rate_runav.txt"]
+        # wide sets: plain tables (the tistools writer is quadratic in the number of rows)
+        for key, grid, what in (("pcurve", wham_lambdas, "P_A(lambda)"),
+                                ("prob", None if wham_edges is None else 0.5 * (wham_edges[1:] + wham_edges[:-1]),
+                                 "normalised RPE density (prob)"),
+                                ("committor", None if wham_edges is None else 0.5 * (wham_edges[1:] + wham_edges[:-1]),
+                                 "conditional committor")):
+            if grid is None:
+                continue
+            np.savetxt(outdir / f"wham_{key}_runav.txt", np.c_[cycles, wres[key]],
+                       header=f"running estimate of the {what}; first column: paths, then one column per point\n"
+                              f"points: " + " ".join(f"{g:.6g}" for g in grid))
+            written.append(f"wham_{key}_runav.txt")
 
     # -------------------------------------------------------------------------
     # 3. VECTORIZED BLOCK ERROR ANALYSIS
@@ -400,6 +585,11 @@ def error_analysis_staple(
     else:
         log()
         log(f"!! Only {len(runav_pcross)} valid running estimates: skipping block error analysis.")
+
+    if wham:
+        written += _wham_block_errors(wres, cycles, interval, outdir, weight_results['interfaces'],
+                                      ploc_MSM_stored[-1], wham_lambdas, wham_edges, time_unit,
+                                      log, verbose, bool(output))
 
     log(f"Written to {outdir}:")
     for fname in written:
