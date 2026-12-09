@@ -248,3 +248,27 @@ def test_absorbing_solve_keeps_relative_accuracy():
     T2 = np.arange(1, 8)
     np.testing.assert_allclose(absorbing_solve(M2, T2, M2[T2, -1]),
                                np.linalg.solve(np.eye(7) - M2[np.ix_(T2, T2)], M2[T2, -1]), rtol=1e-12)
+
+
+def test_absorbing_solve_ignores_roundoff_deficits():
+    """Rows that miss 1 by round-off must not leak: with P ~ 1e-19 such a leak dominated the visit numbers."""
+    from inftools.istar.rpe import absorbing_solve, committor_states, visits_per_cycle
+    rng = np.random.default_rng(0)
+    NS = 23
+    M = np.zeros((NS, NS))
+    M[0, 1] = 1.0
+    M[-1, 0] = 1.0
+    for i in range(1, NS - 1):
+        u = (0.01 if i < 10 else 0.4) * rng.uniform(0.5, 1.5)
+        s = rng.uniform(0, 0.3)
+        w = np.array([1 - u - s, s, u]) * rng.uniform(1, 3)
+        M[i, i - 1:i + 2] = w / w.sum()             # normalised like counts: sums are 1 +- 1e-16
+    assert np.any(M.sum(axis=1) < 1.0)
+    P = committor_states(M)[1]
+    assert P < 1e-17
+    nu = visits_per_cycle(M)
+    # one visit to [0-] per cycle, 1 / P cycles per A -> B event
+    assert abs(nu[0] * P - 1.0) < 1e-12
+    # visits to [B] per event from the fundamental matrix with only B absorbing
+    G = absorbing_solve(M, np.arange(NS - 1), np.eye(NS - 1))
+    assert abs(G[0] @ M[:-1, -1] - 1.0) < 1e-12

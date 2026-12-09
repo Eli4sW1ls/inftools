@@ -334,8 +334,10 @@ def absorbing_solve(M: np.ndarray, T, rhs) -> np.ndarray:
     Q = M[np.ix_(T, T)].copy()
     out = np.ones(len(M), bool)
     out[T] = False
+    # Only the explicit flows out of T are absorbed. A row deficit 1 - sum(M[k]) must NOT be: rows of a
+    # normalised M miss 1 by round-off (~1e-16), and absorbing that leaks more than P_cross ~ 1e-17 itself
+    # (visits per event ~ 1 / P were 137x too small, so MFPT, flux, rho_A and TPT_AB with them).
     e = M[np.ix_(T, np.flatnonzero(out))].sum(axis=1) if out.any() else np.zeros(len(T))
-    e += np.maximum(1.0 - M[T].sum(axis=1), 0.0)         # rows summing to < 1: the deficit is absorbed too
     diag = np.diag(Q).copy()
     dead = (e + Q.sum(axis=1) - diag) <= 0
     e[dead] = 1.0                                        # no outflow at all: absorbed
