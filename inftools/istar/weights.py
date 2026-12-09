@@ -971,7 +971,8 @@ def path_ensemble_weights(D: Dict):
         ratio = np.where(path_w_c != 0, path_f / path_w_c, 0.0)
     denom = ratio.sum(axis=0)
     numer = path_f.sum(axis=0)
-    norm = np.where(denom != 0, numer / denom, 0.0)
+    with np.errstate(divide="ignore", invalid="ignore"):   # empty ensembles (e.g. the mirrored [0-])
+        norm = np.where(denom != 0, numer / denom, 0.0)
     weight_k = ratio * norm[np.newaxis, :]
     is_ens0 = ((path_w_c != 0) & (path_f != 0))[:, 0]
     return weight_k, is_ens0

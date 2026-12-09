@@ -27,6 +27,12 @@ The command `inft center_periodic` can be run to re-center an .xyz trajectory to
 inft center_periodic -i co2.xyz -o co2_c.xyz -c 12.4138 -idx 0
 ```
 
+## Documentation
+
+* [Reweighted path ensemble for StapleTIS / iSTAR](docs/staple_rpe.md): path weights, continuous crossing
+  probabilities, conditional and equilibrium free energies and committors, B side, and error bars
+  (`inft staple_rpe`, `inft error_analysis_staple --wham`).
+
 ## Development practice
 
 Current CLI capabilities is powered by the [Typer](https://typer.tiangolo.com/) python library.

@@ -124,24 +124,31 @@ def _wham_block_errors(wres, cycles, interval, outdir, interfaces, pcross_msm, l
                        time_unit, log, verbose, echo):
     """Block errors of the running RPE (WHAM) estimates; returns the files written."""
     from tistools import write_plot_block_error
-    from inftools.istar.rpe import RPE_RATE_LABELS
+    from inftools.istar.rpe import RPE_B_LABELS, RPE_RATE_LABELS
 
     print("Computing RPE (WHAM) block errors...", file=sys.stderr)
     written = []
     plateau = {}
-    for key in ("pcross", "rates", "pcurve", "prob", "committor"):
-        data = wres[key]
-        if data.shape[1] == 0:
+    small = ("pcross", "rates", "pcross_B", "rates_B")
+    for key in ("pcross", "rates", "pcurve", "prob", "committor",
+                "pcross_B", "rates_B", "pcurve_B", "prob_eq", "committor_eq", "tr_ratio"):
+        data = wres.get(key)
+        if data is None or data.shape[1] == 0:
             continue
-        runav = data[_finite_tail(data):]
+        cols = np.isfinite(data[-1])            # e.g. equilibrium bins above lambda_{N-2}: always NaN
+        if not cols.any():
+            continue
+        runav = data[:, cols][_finite_tail(data[:, cols]):]
         sizes = np.arange(1, len(runav) // 5 + 1, dtype=np.intp)
         if len(sizes) == 0:
             log(f"!! RPE {key}: only {len(runav)} finite running estimates, no block errors")
             continue
         err = compute_rel_errors_2d(runav, sizes)
-        plateau[key] = (runav[-1], plateau_error(err, sizes)[0])
-        name = f"wham_{'rate' if key == 'rates' else key}_block_errors_{interval}"
-        if key in ("pcross", "rates"):
+        val, rel = np.full(data.shape[1], np.nan), np.full(data.shape[1], np.nan)
+        val[cols], rel[cols] = runav[-1], plateau_error(err, sizes)[0]
+        plateau[key] = (val, rel)
+        name = f"wham_{key.replace('rates', 'rate')}_block_errors_{interval}"
+        if key in small:
             with quiet(not verbose):
                 write_plot_block_error(str(outdir / name), runav, err, interval)
             written.append(f"{name}.txt / .png")
@@ -151,39 +158,81 @@ def _wham_block_errors(wres, cycles, interval, outdir, interfaces, pcross_msm, l
             written.append(f"{name}.txt")
 
     interfaces = np.asarray(interfaces, dtype=float)
+    unit = "engine time units" if time_unit == 1.0 else f"engine time units x {time_unit:g}"
     lines = ["", "    RPE (WHAM) Block Error Summary:", "    ---------------------------------------------------"]
     if "pcross" in plateau:
         P, rel = plateau["pcross"]
-        lines.append(f"    {'lambda':>10} {'P_A WHAM':>13} {'+- (rel)':>10} {'P_A MSM':>13} {'diff/err':>9}")
-        for lam, p, r, pm in zip(interfaces, P, rel, pcross_msm):
+        has_B = "pcross_B" in plateau
+        PB, relB = plateau["pcross_B"] if has_B else (None, None)
+        lines.append(f"    {'lambda':>10} {'P_A WHAM':>13} {'+- (rel)':>10} {'P_A MSM':>13} {'diff/err':>9}"
+                     + (f" {'P_B(.|l_N-2)':>13} {'+- (rel)':>10}" if has_B else ""))
+        for k, (lam, p, r, pm) in enumerate(zip(interfaces, P, rel, pcross_msm)):
             z = (p - pm) / (p * r) if r > 0 else 0.0
-            lines.append(f"    {lam:>10.5g} {p:>13.6e} {r * 100:>9.2f}% {pm:>13.6e} {z:>9.2f}")
+            lines.append(f"    {lam:>10.5g} {p:>13.6e} {r * 100:>9.2f}% {pm:>13.6e} {z:>9.2f}"
+                         + (f" {PB[k]:>13.6e} {relB[k] * 100:>9.2f}%" if has_B else ""))
+        if has_B:
+            lines.append("    (P_A: reach lambda before A after leaving A; P_B: reach lambda before B after leaving B and\n"
+                         "     reaching lambda_N-2 -- no ensemble samples the exits from B that return earlier)")
     if "rates" in plateau:
         val, rel = plateau["rates"]
-        unit = "engine time units" if time_unit == 1.0 else f"engine time units x {time_unit:g}"
         lines.append(f"    (MFPT/Rate/Flux: time in {unit}, from the RPE cycle time)")
-        lines += [f"    {lab:<12}: {v:>13.6e}  +- {v * r:.3e}  ({r * 100:.2f}%)"
+        lines += [f"    {lab:<14}: {v:>13.6e}  +- {v * r:.3e}  ({r * 100:.2f}%)"
                   for lab, v, r in zip(RPE_RATE_LABELS, val, rel)]
+    if "rates_B" in plateau:
+        val, rel = plateau["rates_B"]
+        lines.append(f"    B side (time in {unit}; nothing samples the inside of B or the exits from B that return before\n"
+                     f"    lambda_N-2, so no k_BA, K or B population; P_BA_cond = P(lambda_A | lambda_N-2, from B)):")
+        lines += [f"    {lab:<14}: {v:>13.6e}  +- {v * r:.3e}  ({r * 100:.2f}%)"
+                  for lab, v, r in zip(RPE_B_LABELS, val, rel)]
+        tab, tba = val[1], val[2]
+        s = np.hypot(tab * rel[1], tba * rel[2])
+        lines.append(f"    Time reversal: TPT_AB - TPT_BA = {tab - tba:.4g} ({(tab - tba) / s:+.2f} sigma, "
+                     f"errors taken as independent)")
     if "pcurve" in plateau:
         P, rel = plateau["pcurve"]
-        np.savetxt(outdir / f"wham_pcurve_{interval}.txt", np.c_[lambdas, P, rel, P * rel],
-                   header="continuous crossing probability from the RPE\nlambda P_A rel_err abs_err")
+        cols, head = [lambdas, P, rel, P * rel], "lambda P_A rel_err abs_err"
+        if "pcurve_B" in plateau:
+            PB, relB = plateau["pcurve_B"]
+            cols += [PB, relB, PB * relB]
+            head += " P_B rel_err_B abs_err_B"
+        np.savetxt(outdir / f"wham_pcurve_{interval}.txt", np.column_stack(cols),
+                   header="continuous crossing probabilities from the RPE\n" + head)
         written.append(f"wham_pcurve_{interval}.txt")
+    x = None if edges is None else 0.5 * (edges[1:] + edges[:-1])
     if "prob" in plateau or "committor" in plateau:
-        x = 0.5 * (edges[1:] + edges[:-1])
         nan = np.full(len(x), np.nan)
         prob, sF = plateau.get("prob", (nan, nan))
         q, rq = plateau.get("committor", (nan, nan))
         with np.errstate(divide="ignore", invalid="ignore"):
             F = -np.log(prob / np.nanmax(prob))
         np.savetxt(outdir / f"wham_profile_{interval}.txt", np.c_[x, F, sF, q, q * rq],
-                   header="RPE profiles between lambda_A and lambda_B (F in kT, error of F = relative error of the density)\n"
-                          "lambda F sigma_F committor sigma_committor")
+                   header="A-conditional RPE profiles between lambda_A and lambda_B (F in kT, error of F = relative "
+                          "error of the density)\nlambda F_A sigma_F committor_A sigma_committor")
         written.append(f"wham_profile_{interval}.txt")
-        lines.append(f"    Free energy profile  : max sigma_F = {np.nanmax(sF):.3f} kT "
+        lines.append(f"    A-cond. free energy  : max sigma_F = {np.nanmax(sF):.3f} kT "
                      f"(mean {np.nanmean(sF):.3f} kT over {len(x)} bins)")
-        lines.append(f"    Committor profile    : max sigma_q = {np.nanmax(q * rq):.4f} "
+        lines.append(f"    A-cond. committor    : max sigma_q = {np.nanmax(q * rq):.4f} "
                      f"(mean {np.nanmean(q * rq):.4f})")
+    if any(k in plateau for k in ("prob_eq", "committor_eq", "tr_ratio")):
+        nan = np.full(len(x), np.nan)
+        prob, sF = plateau.get("prob_eq", (nan, nan))
+        q, rq = plateau.get("committor_eq", (nan, nan))
+        ratio, rr = plateau.get("tr_ratio", (nan, nan))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            F = -np.log(prob / np.nanmax(prob))
+            z = np.log(ratio) / rr
+        np.savetxt(outdir / f"wham_equilibrium_{interval}.txt", np.c_[x, F, sF, q, q * rq, ratio, ratio * rr, z],
+                   header="equilibrium profiles from the A- and B-conditional RPEs (rho_eq = rho_A + rho_B; F in kT)\n"
+                          "and the time-reversal check rho_AB / rho_BA (transition-path densities, 1 for reversible "
+                          "dynamics; z = ln ratio / its error)\n"
+                          "lambda F_eq sigma_F committor_eq sigma_committor ratio_AB_BA sigma_ratio z")
+        written.append(f"wham_equilibrium_{interval}.txt")
+        lines.append(f"    Equilibrium F        : max sigma_F = {np.nanmax(sF):.3f} kT (mean {np.nanmean(sF):.3f} kT)")
+        lines.append(f"    Equilibrium committor: max sigma_q = {np.nanmax(q * rq):.4f} (mean {np.nanmean(q * rq):.4f})")
+        if np.any(np.isfinite(z)):
+            k = int(np.nanargmax(np.abs(z)))
+            lines.append(f"    Time reversal rho_AB/rho_BA: chi2/bin = {np.nanmean(z ** 2):.2f} (1 expected), "
+                         f"max |z| = {abs(z[k]):.2f} at lambda = {x[k]:.4g}")
     _plot_wham_profiles(outdir / f"wham_profiles_{interval}.png", plateau, interfaces, lambdas, edges)
     written.append(f"wham_profiles_{interval}.png")
     text = "\n".join(lines) + "\n"
@@ -194,33 +243,62 @@ def _wham_block_errors(wres, cycles, interval, outdir, interfaces, pcross_msm, l
 
 
 def _plot_wham_profiles(fname, plateau, interfaces, lambdas, edges):
-    """P_A(lambda), F and committor with their block-error bands."""
+    """P(lambda), F, committor and the time-reversal ratio with their block-error bands."""
     import matplotlib.pyplot as plt
 
-    panels = [k for k in ("pcurve", "prob", "committor") if k in plateau]
-    fig, axes = plt.subplots(1, max(len(panels), 1), figsize=(4.2 * max(len(panels), 1), 3.4), squeeze=False)
-    for ax, key in zip(axes[0], panels):
+    x = None if edges is None else 0.5 * (edges[1:] + edges[:-1])
+
+    def band(ax, xx, y, dy, color, label):
+        ax.plot(xx, y, color=color, label=label)
+        ax.fill_between(xx, y - dy, y + dy, color=color, alpha=0.3, lw=0)
+
+    def free_energy(key):
         val, rel = plateau[key]
-        if key == "pcurve":
-            x, y, dy = lambdas, val, val * rel
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return -np.log(val / np.nanmax(val)), rel
+
+    panels = []
+    if "pcurve" in plateau:
+        panels.append("P")
+    if "prob" in plateau or "prob_eq" in plateau:
+        panels.append("F")
+    if "committor" in plateau or "committor_eq" in plateau:
+        panels.append("q")
+    if "tr_ratio" in plateau:
+        panels.append("tr")
+    n = max(len(panels), 1)
+    fig, axes = plt.subplots(1, n, figsize=(4.2 * n, 3.4), squeeze=False)
+    for ax, kind in zip(axes[0], panels):
+        if kind == "P":
+            for key, pkey, c, lab in (("pcurve", "pcross", "C0", "from A"), ("pcurve_B", "pcross_B", "C1", "from B")):
+                if key not in plateau:
+                    continue
+                val, rel = plateau[key]
+                band(ax, lambdas, val, val * rel, c, lab)
+                if pkey in plateau:
+                    P, r = plateau[pkey]
+                    ax.errorbar(interfaces, P, yerr=P * r, fmt="o", ms=3, color=c)
             ax.set_yscale("log")
-            ax.set_ylabel(r"$P_A(\lambda)$")
-            if "pcross" in plateau:
-                P, r = plateau["pcross"]
-                ax.errorbar(interfaces, P, yerr=P * r, fmt="o", ms=3, color="k", label="interfaces")
-                ax.legend(frameon=False)
-        elif key == "prob":
-            x = 0.5 * (edges[1:] + edges[:-1])
-            with np.errstate(divide="ignore", invalid="ignore"):
-                y = -np.log(val / np.nanmax(val))
-            dy = rel
-            ax.set_ylabel(r"$F_A$ / kT")
-        else:
-            x = 0.5 * (edges[1:] + edges[:-1])
-            y, dy = val, val * rel
+            ax.set_ylabel(r"$P(\lambda)$")
+        elif kind == "F":
+            for key, c, lab in (("prob", "C0", "A-conditional"), ("prob_eq", "C1", "equilibrium")):
+                if key in plateau:
+                    y, dy = free_energy(key)
+                    band(ax, x, y, dy, c, lab)
+            ax.set_ylabel("F / kT")
+        elif kind == "q":
+            for key, c, lab in (("committor", "C0", "A-conditional"), ("committor_eq", "C1", "equilibrium")):
+                if key in plateau:
+                    val, rel = plateau[key]
+                    band(ax, x, val, val * rel, c, lab)
             ax.set_ylabel("committor")
-        ax.plot(x, y, color="C0")
-        ax.fill_between(x, y - dy, y + dy, color="C0", alpha=0.3, lw=0)
+        else:
+            val, rel = plateau["tr_ratio"]
+            band(ax, x, val, val * rel, "C2", None)
+            ax.axhline(1.0, color="k", lw=0.8)
+            ax.set_ylabel(r"$\rho_{AB} / \rho_{BA}$")
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend(frameon=False, fontsize=8)
         for lam in interfaces:
             ax.axvline(lam, color="0.85", lw=0.6, zorder=0)
         ax.set_xlabel(r"$\lambda$")
@@ -242,6 +320,7 @@ def error_analysis_staple(
     pathlengths: Annotated[bool, typer.Option("--pathlengths", help="Also compute running flux/MFPT/rate estimates (balanced tau1/tau2) from the path lengths in <load-dir>/<pnr>/order.txt")] = False,
     wham: Annotated[bool, typer.Option("--wham", help="Also compute running estimates and block errors of the staple RPE (WHAM over hop classes, inftools.istar.rpe): P_A at the interfaces, P_A(lambda), MFPT/rate/flux, conditional free energy and committor. Reads the order parameters like --pathlengths")] = False,
     wham_npts: Annotated[int, typer.Option("--wham-npts", help="Number of lambda points between lambda_A and lambda_B for the continuous P_A(lambda) of --wham (0: off)")] = 50,
+    wham_b: Annotated[bool, typer.Option("--wham-b/--no-wham-b", help="With --wham, also the B-conditional RPE (trajectories that last left B, by mirroring the simulation): P_B(lambda), the B -> A transition path time, the equilibrium free energy and committor (rho_eq = rho_A + rho_B) and the time-reversal check rho_AB / rho_BA")] = True,
     wham_bins: Annotated[int, typer.Option("--wham-bins", help="Number of order-parameter bins between lambda_A and lambda_B for the free energy and committor profiles of --wham (0: off)")] = 50,
     load_dir: Annotated[Optional[str], typer.Option("--load-dir", help="Directory with one <pnr>/order.txt per path, used by --pathlengths and --wham (default: <simdir>/load)")] = None,
     h5: Annotated[Optional[str], typer.Option("--h5", help="h5 archive with the order.txt of every path (`inft store_txt -order`), read instead of --load-dir (default: <simdir>/archive.h5 if it exists and --load-dir is not given)")] = None,
@@ -395,6 +474,17 @@ def error_analysis_staple(
                   f"{h5 if h5 is not None else load_dir}; the RPE (WHAM) estimates are meaningless. "
                   f"Use the archive (--h5, `inft store_txt -order`).", file=sys.stderr)
         xi_wham = compute_xi_running(D) if lm1 is not None else None
+        hops_B = None
+        if wham_b:
+            print("Extracting hops for the B side...", file=sys.stderr)
+            t_hops = time.time()
+            hops_B = extract_hops(weight_results, load_dir=load_dir, h5_file=h5, edges=wham_edges,
+                                  cache_file=outdir / "rpe_hops_B.npz", recompute=recompute_taus,
+                                  progress_factory=hop_factory, side="B")
+            stB = hops_B["stats"]
+            print(f"  B-side hops done in {_fmt_time(time.time() - t_hops)} "
+                  f"({stB['cached']} cached, {stB['read']} read)", file=sys.stderr)
+            log(f"RPE hops (B)    : {len(hops_B['a'])} hops (B-conditional, mirrored simulation)")
 
     nskip_arr = snapshot_rows(N_paths, interval)
     start_cyc = max(10, interval)
@@ -463,7 +553,7 @@ def error_analysis_staple(
         t_w = time.time()
         progress = None if quiet_progress else make_progress(nskip_arr)
         wres = running_rpe(weight_results, hops, nskip_arr, lambdas=wham_lambdas,
-                           xi_running=xi_wham, time_fac=time_fac, progress=progress)
+                           xi_running=xi_wham, time_fac=time_fac, progress=progress, hops_B=hops_B)
         log(f"RPE (WHAM) running estimates completed in {_fmt_time(time.time() - t_w)}.")
         with quiet(not verbose):
             write_running_estimates(outdir / "wham_pcross_runav.txt", cycles, wres["pcross"], "Pcross_WHAM")
@@ -471,12 +561,23 @@ def error_analysis_staple(
                                     *[x for i, lab in enumerate(RPE_RATE_LABELS)
                                       for x in (wres["rates"][:, i], lab)])
         written += ["wham_pcross_runav.txt", "wham_rate_runav.txt"]
+        if hops_B is not None:
+            from inftools.istar.rpe import RPE_B_LABELS
+            with quiet(not verbose):
+                write_running_estimates(outdir / "wham_pcross_B_runav.txt", cycles, wres["pcross_B"], "Pcross_B_WHAM")
+                write_running_estimates(outdir / "wham_rate_B_runav.txt", cycles,
+                                        *[x for i, lab in enumerate(RPE_B_LABELS)
+                                          for x in (wres["rates_B"][:, i], lab)])
+            written += ["wham_pcross_B_runav.txt", "wham_rate_B_runav.txt"]
         # wide sets: plain tables (the tistools writer is quadratic in the number of rows)
-        for key, grid, what in (("pcurve", wham_lambdas, "P_A(lambda)"),
-                                ("prob", None if wham_edges is None else 0.5 * (wham_edges[1:] + wham_edges[:-1]),
-                                 "normalised RPE density (prob)"),
-                                ("committor", None if wham_edges is None else 0.5 * (wham_edges[1:] + wham_edges[:-1]),
-                                 "conditional committor")):
+        centers = None if wham_edges is None else 0.5 * (wham_edges[1:] + wham_edges[:-1])
+        wide = [("pcurve_B", wham_lambdas, "P_B(lambda)"),
+                ("prob_eq", centers, "normalised equilibrium density"),
+                ("committor_eq", centers, "equilibrium committor"),
+                ("tr_ratio", centers, "time-reversal ratio rho_AB / rho_BA")] if hops_B is not None else []
+        for key, grid, what in wide + [("pcurve", wham_lambdas, "P_A(lambda)"),
+                                       ("prob", centers, "normalised RPE density (prob)"),
+                                       ("committor", centers, "conditional committor")]:
             if grid is None:
                 continue
             np.savetxt(outdir / f"wham_{key}_runav.txt", np.c_[cycles, wres[key]],

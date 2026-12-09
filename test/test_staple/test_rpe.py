@@ -82,6 +82,10 @@ def _toy_weight_results():
         (0, 4, [-0.2, 0.5, 1.5, 2.5, 3.5, 4.2]),
         (2, 1, [0.9, 1.5, 2.5, 2.2, 1.5, 0.8, 0.5, 0.9, 1.6, 2.1]),
         (1, 0, [-0.3, -0.1, 0.4, 1.3, 1.6, 1.1, 0.4, -0.2]),
+        (4, 2, [4.2, 3.5, 2.6, 1.8, 1.5, 2.2, 3.1]),        # B -> min-turn at 2
+        (4, 0, [4.2, 3.3, 2.2, 1.2, 0.3, -0.2]),            # B -> A
+        (4, 3, [4.2, 3.5, 2.5, 3.2, 4.1]),                  # excursion B -> (2, 3] -> B
+        (3, 4, [4.3, 3.4, 2.7, 3.3, 4.2]),                  # the same, stored the other way round
     ]
     rng = np.random.default_rng(3)
     n_ens = len(INTF)
@@ -150,3 +154,41 @@ def test_wham_class_warm_start_same_result():
     W2, P2 = wham_class(c, member, P0=P * 1.1)
     np.testing.assert_allclose(W2, W, rtol=1e-8)
     np.testing.assert_allclose(P2, P, rtol=1e-8)
+
+
+def test_b_side_windows_and_equilibrium():
+    from inftools.istar.rpe import equilibrium_profile, extract_hops, solve_rpe
+    wr, orders = _toy_weight_results()
+    edges = np.linspace(0.0, 4.0, 9)
+    r = {}
+    for side in ("A", "B"):
+        H = extract_hops(wr, orders=orders, edges=edges, side=side)
+        r[side] = solve_rpe(wr, H)
+        # every hop's MC weight lies in its windows (the mirrored windows have middle interfaces 1 .. N-1)
+        assert r[side].info["MC weight outside the hop's windows (dropped)"] == 0.0
+    B = r["B"]
+    assert 0 < B.pcross < 1 and np.all(B.nu >= -1e-12)
+    assert B.side == "B" and set(B.hops["a"]) >= {0, 1}     # mirrored: B -> turn and the excursion
+    # conditional on lambda_{N-2}: P_B is 1 there and decreases towards A
+    P = B.pcross_curve(INTF)
+    assert P[-2] == pytest.approx(1.0)
+    assert np.all(np.diff(P[:-1]) >= -1e-12)
+    eq = equilibrium_profile(r["A"], B)
+    assert np.array_equal(eq["valid"], edges[1:] <= INTF[-2])
+    assert np.all(np.isnan(eq["rho_eq"][~eq["valid"]]))
+    q = eq["committor"][eq["valid"]]
+    assert np.all((q >= -1e-12) & (q <= 1 + 1e-12))
+
+
+def test_equilibrium_histogram_matches_profile():
+    from inftools.istar.rpe import equilibrium_histogram, equilibrium_profile, extract_hops, solve_rpe
+    wr, orders = _toy_weight_results()
+    edges = np.linspace(0.05, 2.95, 7)                  # below lambda_{N-2} = 3, off the toy values
+    rA, rB = (solve_rpe(wr, extract_hops(wr, orders=orders, edges=edges, side=s)) for s in ("A", "B"))
+    prof = equilibrium_profile(rA, rB)
+    hist = equilibrium_histogram(rA, rB, orders, bins=edges)
+    np.testing.assert_allclose(hist["rho_eq"], prof["rho_eq"])
+    np.testing.assert_allclose(hist["committor"], prof["committor"])
+    np.testing.assert_allclose(hist["rho_BA"], prof["rho_BA"], atol=1e-12)
+    # side B weights are written in the original interface numbering
+    assert set(rB.hops["a_orig"][rB.hops["F"] > 0]) <= {1, 2, 3, 4}

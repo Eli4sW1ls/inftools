@@ -49,6 +49,28 @@ paths.
    all other hops move on as before (memory loss at turns, the iSTAR
    assumption).
 
+5. *B side and equilibrium.* The same construction on the mirrored
+   simulation (lambda -> -lambda, :func:`mirror_weight_results`) gives
+   the B-conditional RPE: hops leaving B, the same interior turn classes,
+   absorbed at A. Two things have no mirror image: [0-] (nothing samples
+   the inside of B) and [0+] (nothing samples the exits from B that return
+   before lambda_{N-2}; the last window only holds paths crossing its
+   middle interface lambda_{N-2}). So the B side is conditional on
+   reaching lambda_{N-2}: it gives P_B(lambda | lambda_{N-2}) and, per
+   B -> A event, the density below lambda_{N-2} and the complete B -> A
+   transition-path density. Since A -> B and B -> A events alternate in
+   equilibrium and both RPEs are per event, ``rho_eq = rho_A + rho_B``
+   is the equilibrium density below lambda_{N-2} (no flux or dwell time
+   needed), with equilibrium committor ``sum F q / sum F`` over both
+   sides; :func:`equilibrium_profile`. Rates from B, the equilibrium
+   constant and anything inside B need the time in B, which is not
+   sampled. For time-reversible dynamics the A -> B and B -> A
+   transition-path densities (``sum F h`` per bin) must agree: a check of
+   convergence and of the memory loss at turns that RETIS has no analogue
+   of within one simulation. On the B side infretis stores the excursion
+   B -> (lambda_{N-3}, lambda_{N-2}] -> B labelled either way round with
+   equal frequency, so both labels are used there.
+
 The only assumptions beyond those of the iSTAR MSM are that each window
 samples each hop class proportional to the equilibrium path measure, and
 that hops are Markovian at turns. Classes follow the path labels, as the
@@ -73,6 +95,7 @@ from .weights import path_ensemble_weights
 __all__ = [
     "turn_scan", "hop_sequence", "path_hops", "wham_class", "msm_matrix",
     "StapleRPE", "extract_hops", "solve_rpe", "staple_rpe", "running_rpe",
+    "mirror_weight_results", "equilibrium_profile", "equilibrium_histogram", "RPE_RATE_LABELS", "RPE_B_LABELS",
 ]
 
 
@@ -337,7 +360,7 @@ class StapleRPE:
     mfpt_frames : sum_X F |seg X|, the A -> B cycle time in frames.
     """
 
-    def __init__(self, interfaces, hops, class_P, p, xi, lm1, info, counts=None, edges=None):
+    def __init__(self, interfaces, hops, class_P, p, xi, lm1, info, counts=None, edges=None, side="A"):
         self.interfaces = np.asarray(interfaces, dtype=float)
         self.N = len(self.interfaces)
         self.hops = hops
@@ -348,10 +371,16 @@ class StapleRPE:
         self.info = info
         self.counts = counts
         self.edges = edges
+        self.side = side
+        self._sign = 1.0 if side == "A" else -1.0      # lambda -> internal (mirrored for B)
         self.M = msm_matrix(p)
-        self.nu = visits_per_cycle(self.M)
         self.h_states = committor_states(self.M)
         self.pcross = float(self.h_states[1])
+        if not self.pcross > 1e-300:
+            # the far state is never reached (e.g. early in a run): no cycle, no weights
+            self.nu = np.full(len(self.M), np.nan)
+        else:
+            self.nu = visits_per_cycle(self.M)
         st = hops["state"]
         F = np.zeros(len(st))
         ok = st >= 0
@@ -360,12 +389,19 @@ class StapleRPE:
         F[z] /= xi
         hops["F"] = F
         hops["h"] = np.where(hops["end_state"] >= 0, self.h_states[np.maximum(hops["end_state"], 0)], 0.0)
+        # committor to (original) B; h is the probability to reach the far state of this side
+        hops["q"] = hops["h"] if side == "A" else 1.0 - hops["h"]
         self.mfpt_frames = float(np.sum(F * (hops["e"] - hops["s"])))
+        self.tp_frames = float(np.sum(F * hops["h"] * (hops["e"] - hops["s"])))
 
     # ---------------------------------------------------------------- crossing probability
     def pcross_curve(self, lambdas) -> np.ndarray:
         """
         Continuous crossing probability P_A(lambda) = P(reach lambda before A | left A).
+
+        Side B: P_B(lambda | lambda_{N-2}) = P(reach lambda before B | left B
+        and reached lambda_{N-2}); exits from B that return earlier are not
+        sampled by any ensemble.
 
         Uses the class-conditional hop distributions (binless) and the MSM
         truncated at each lambda.
@@ -377,7 +413,7 @@ class StapleRPE:
         d, r, W, st, es = (H[k][sel] for k in ("dir", "reach", "W", "state", "end_state"))
         out = np.zeros(len(np.atleast_1d(lambdas)))
         NS = 2 * N - 1
-        for n, lam in enumerate(np.atleast_1d(lambdas)):
+        for n, lam in enumerate(self._sign * np.atleast_1d(np.asarray(lambdas, dtype=float))):
             if lam <= intf[0]:
                 out[n] = 1.0
                 continue
@@ -405,19 +441,21 @@ class StapleRPE:
         H = self.hops
         m = (H["a"] == a) & (H["dir"] == direction) & (H["state"] >= 0)
         r, W = H["reach"][m], H["W"][m]
-        lam = np.atleast_1d(lambdas)
+        lam = self._sign * np.atleast_1d(np.asarray(lambdas, dtype=float))
         if direction > 0:
             return np.array([W[r >= x].sum() for x in lam])
         return np.array([W[r <= x].sum() for x in lam])
 
     # ---------------------------------------------------------------- phase points
-    def iter_frames(self, source: OrderSource, cols=(0,), cv=None):
+    def iter_frames(self, source: OrderSource, cols=(0,), cv=None, lam_max: Optional[float] = None):
         """
-        Yield ``(values, F, h)`` per hop with a nonzero weight.
+        Yield ``(values, F, h)`` per hop with a nonzero weight (h: probability
+        to reach the far state of this side, B for side A, A for side B).
 
         values are the per-frame CVs of the hop's frames [s, e): the
         order.txt columns ``cols`` (0 = order parameter, time column
-        already dropped) or ``cv(order_array)`` if given.
+        already dropped) or ``cv(order_array)`` if given. With ``lam_max``
+        only the frames with order parameter <= lam_max are kept.
         """
         H = self.hops
         idx = np.flatnonzero(H["F"] > 0)
@@ -435,24 +473,32 @@ class StapleRPE:
             vals = np.asarray(vals)
             if vals.ndim == 1:
                 vals = vals[:, None]
+            keep = None if lam_max is None else np.asarray(order)[:, 0] <= lam_max
             for i in rows:
-                yield vals[H["s"][i]:H["e"][i]], H["F"][i], H["h"][i]
+                v = vals[H["s"][i]:H["e"][i]]
+                if keep is not None:
+                    v = v[keep[H["s"][i]:H["e"][i]]]
+                yield v, H["F"][i], H["h"][i]
 
-    def histogram(self, source: OrderSource, bins, cols=(0,), cv=None, range=None) -> Dict:
+    def histogram(self, source: OrderSource, bins, cols=(0,), cv=None, range=None,
+                  lam_max: Optional[float] = None) -> Dict:
         """
         Reweighted phase-point histograms in one or two CVs.
 
         Returns a dict with 'edges', 'centers', 'rho' (time density of
-        trajectories last in A, frames per A -> B event per unit CV),
-        'F' = -ln(rho / max rho) (conditional free energy, kT),
-        'committor' (conditional committor, NaN in empty bins) and
-        'rho_AB' (density on trajectories from A that next reach B).
+        trajectories last in A (side B: last in B), frames per transition
+        event per unit CV), 'F' = -ln(rho / max rho) (conditional free
+        energy, kT), 'committor' (to B, NaN in empty bins) and
+        'rho_reactive' (density on the transition paths of this side,
+        A -> B or B -> A; side A also as 'rho_AB').
         """
         samples, weights, hw = [], [], []
-        for v, F, h in self.iter_frames(source, cols=cols, cv=cv):
+        for v, F, h in self.iter_frames(source, cols=cols, cv=cv, lam_max=lam_max):
             samples.append(v)
             weights.append(np.full(len(v), F))
             hw.append(np.full(len(v), F * h))
+        if not samples:
+            raise ValueError("no weighted frames to histogram (no order parameters found?)")
         X = np.concatenate(samples)
         w = np.concatenate(weights)
         wh = np.concatenate(hw)
@@ -473,20 +519,26 @@ class StapleRPE:
         with np.errstate(divide="ignore", invalid="ignore"):
             F = -np.log(rho / rho.max())
             comm = np.where(H > 0, Hh / H, np.nan)
+        if self.side == "B":
+            comm = 1.0 - comm
         centers = [0.5 * (e[1:] + e[:-1]) for e in edges]
-        return {"edges": edges if dim > 1 else edges[0], "centers": centers if dim > 1 else centers[0],
-                "rho": rho, "F": F, "committor": comm, "rho_AB": Hh / vol,
-                "total_weight": float(w.sum())}
+        out = {"edges": edges if dim > 1 else edges[0], "centers": centers if dim > 1 else centers[0],
+               "rho": rho, "F": F, "committor": comm, "rho_reactive": Hh / vol,
+               "total_weight": float(w.sum())}
+        if self.side == "A":
+            out["rho_AB"] = out["rho_reactive"]
+        return out
 
     def profile(self) -> Dict:
         """
         Order-parameter profiles from the per-hop bin counts of :func:`extract_hops`
         (``edges``), without rereading the trajectories.
 
-        Returns a dict with 'edges', 'centers', 'rho' (frames per A -> B
-        event per unit lambda), 'prob' (rho normalised over the binned
-        range, so ``-ln prob`` is the conditional free energy up to a
-        constant), 'F' (= -ln(rho / max rho), kT) and 'committor'.
+        Returns a dict with 'edges', 'centers', 'rho' (frames per
+        transition event per unit lambda), 'prob' (rho normalised over the
+        binned range, so ``-ln prob`` is the conditional free energy up to
+        a constant), 'F' (= -ln(rho / max rho), kT), 'committor' (to B) and
+        'rho_reactive' (transition-path density of this side per event).
         """
         if self.counts is None:
             raise ValueError("no per-hop bin counts: pass edges to extract_hops")
@@ -496,27 +548,38 @@ class StapleRPE:
         dx = np.diff(self.edges)
         w = H["F"] @ cnt
         wh = (H["F"] * H["h"]) @ cnt
+        wq = (H["F"] * H["q"]) @ cnt
         rho = w / dx
         with np.errstate(divide="ignore", invalid="ignore"):
             prob = rho / np.sum(w)
             F = -np.log(rho / rho.max())
-            comm = np.where(w > 0, wh / w, np.nan)
+            comm = np.where(w > 0, wq / w, np.nan)
         return {"edges": self.edges, "centers": 0.5 * (self.edges[1:] + self.edges[:-1]),
-                "rho": rho, "prob": prob, "F": F, "committor": comm}
+                "rho": rho, "prob": prob, "F": F, "committor": comm, "rho_reactive": wh / dx,
+                "w": w, "wq": wq}
 
     # ---------------------------------------------------------------- output
     def save_weights(self, fname: str):
         """Write one line per hop: pnr a b first_frame last_frame+1 W F committor."""
         H = self.hops
-        np.savetxt(fname, np.c_[H["pnr"], H["a"], H["b"], H["s"], H["e"], H["W"], H["F"], H["h"]],
+        a, b = H.get("a_orig", H["a"]), H.get("b_orig", H["b"])
+        what = "A -> B" if self.side == "A" else "B -> A"
+        q = np.where(H["state"] >= 0, H["q"], np.nan)      # hops that cannot occur on this side
+        np.savetxt(fname, np.c_[H["pnr"], a, b, H["s"], H["e"], H["W"], H["F"], q],
                    fmt=["%10d", "%4d", "%4d", "%8d", "%8d", "%16.8e", "%16.8e", "%12.6f"],
-                   header=("staple RPE weights (F = weight per A->B event; frames [s, e) of the path)\n"
+                   header=(f"staple RPE weights, side {self.side}: F = weight per {what} event; frames [s, e) "
+                           f"of the path; a, b = start / end turn (0 = A, N-1 = B, -1 = [0-] path); "
+                           f"W_class = WHAM weight within the hop class; committor to B (nan: hop not possible on this side)\n"
                            "pnr a b s e W_class F committor"))
 
     def summary(self) -> str:
-        lines = [f"staple RPE: {len(self.hops['a'])} hops, N = {self.N} interfaces",
-                 f"  P(lambda_B | lambda_A) = {self.pcross:.6e}",
-                 f"  A -> B cycle (MFPT_AB) = {self.mfpt_frames:.6g} frames, xi = {self.xi:.4g}"]
+        if self.side == "A":
+            head = [f"  P(lambda_B | lambda_A) = {self.pcross:.6e}",
+                    f"  A -> B cycle (MFPT_AB) = {self.mfpt_frames:.6g} frames, xi = {self.xi:.4g}"]
+        else:
+            head = [f"  P(lambda_A | lambda_N-2, from B) = {self.pcross:.6e}  (B side: conditional on reaching lambda_N-2)"]
+        lines = [f"staple RPE, side {self.side}: {len(self.hops['a'])} hops, N = {self.N} interfaces", *head,
+                 f"  mean transition path time = {self.tp_frames:.6g} frames"]
         for k, v in self.info.items():
             lines.append(f"  {k}: {v}")
         return "\n".join(lines)
@@ -527,10 +590,12 @@ _OK, _NOLABEL, _MISSING, _LABEL10, _ZERO = 0, 1, 2, 3, 4
 _HOP_KEYS = ("a", "b", "s", "e", "reach", "companion")
 
 
-def _hops_of_path(o: np.ndarray, intf: np.ndarray, a_lab: int, b_lab: int, edges):
+def _hops_of_path(o: np.ndarray, intf: np.ndarray, a_lab: int, b_lab: int, edges, both: bool = False):
     """(status, [(a, b, s, e, reach, companion, counts), ...]) of one path."""
     o = np.asarray(o, dtype=float)
     o = o[:, 0] if o.ndim > 1 else o
+    if both and (a_lab, b_lab) == (1, 0):
+        a_lab, b_lab = 0, 1                      # same excursion, stored time-reversed
     nb = 0 if edges is None else len(edges) - 1
 
     def hist(s, e):
@@ -551,9 +616,43 @@ def _hops_of_path(o: np.ndarray, intf: np.ndarray, a_lab: int, b_lab: int, edges
     return _OK, out
 
 
+def mirror_weight_results(weight_results: Dict) -> Dict:
+    """
+    The B side of a simulation as an A side: lambda -> -lambda, interface
+    i -> N-1-i; ensemble pe (middle interface lambda_{pe-1}) is put in
+    column N - pe, the index of its mirrored middle interface
+    (:func:`extract_hops` with side='B' uses these middle interfaces). The
+    [0-] ensemble (inside A) has no mirror image (no ensemble samples the
+    inside of B), so its paths get no weight; lm1 is dropped. Nor has
+    [0+]: no ensemble holds the exits from B that return before
+    lambda_{N-2}, so the B side is conditional on reaching lambda_{N-2}.
+    """
+    D = weight_results["path_data"]
+    intf = np.asarray(weight_results["interfaces"], dtype=float)
+    N = len(intf)
+    a = np.asarray(D["start_intf"]).astype(int)
+    b = np.asarray(D["end_intf"]).astype(int)
+    cols = np.r_[0, N - np.arange(1, N)]         # ensemble pe' = N - pe
+
+    def flip(x, zero_first):
+        x = np.asarray(x, dtype=float)[:, cols].copy()
+        if zero_first:
+            x[:, 0] = 0.0
+        return x
+
+    Dm = {"pnr": D["pnr"],
+          "start_intf": np.where(a >= 0, N - 1 - a, a),
+          "end_intf": np.where(b >= 0, N - 1 - b, b),
+          "path_f": flip(D["path_f"], True),
+          "path_w": flip(D["path_w"], False)}
+    if "ptype" in D:
+        Dm["ptype"] = D["ptype"]
+    return {"path_data": Dm, "interfaces": list(-intf[::-1]), "lm1": None}
+
+
 def extract_hops(weight_results: Dict, load_dir=None, h5_file=None, orders: Optional[Dict] = None,
                  edges=None, cache_file=None, recompute: bool = False,
-                 progress_factory=None) -> Dict:
+                 progress_factory=None, side: str = "A", excursions: Optional[str] = None) -> Dict:
     """
     Hops of every path (the expensive, trajectory-reading part of the RPE).
 
@@ -573,6 +672,18 @@ def extract_hops(weight_results: Dict, load_dir=None, h5_file=None, orders: Opti
     progress_factory : callable, optional
         ``progress_factory(pnrs_to_read)`` returns a ``progress(step)``
         callback.
+    side : 'A' or 'B'
+        'B' gives the hops of the B-conditional ensemble (trajectories
+        that last left B), computed on the mirrored simulation
+        (:func:`mirror_weight_results`); frames, edges and profiles stay in
+        the original lambda.
+    excursions : 'forward' or 'both'
+        How the excursion from the state to the first interface past it and
+        back is used. 'forward' (default on the A side): only paths
+        labelled state -> interface, the time-reversed label is skipped
+        (infretis' [0+] holds extra 1 -> 0 copies that bias P(lambda_1)).
+        'both' (default on the B side, where infretis stores the excursion
+        either way round with equal frequency): both labels.
 
     Returns
     -------
@@ -581,6 +692,16 @@ def extract_hops(weight_results: Dict, load_dir=None, h5_file=None, orders: Opti
     'counts' (n_hops, n_bins) or None), sorted by row, plus 'edges' and
     'stats' (number of paths per status and how many were read).
     """
+    if side not in ("A", "B"):
+        raise ValueError(f"side must be 'A' or 'B', not {side!r}")
+    excursions = excursions or ("forward" if side == "A" else "both")
+    if excursions not in ("forward", "both"):
+        raise ValueError(f"excursions must be 'forward' or 'both', not {excursions!r}")
+    both = excursions == "both"
+    edges_out = None if edges is None else np.asarray(edges, dtype=float)
+    if side == "B":
+        weight_results = mirror_weight_results(weight_results)
+        edges = None if edges is None else -edges_out[::-1]
     D = weight_results["path_data"]
     intf = np.asarray(weight_results["interfaces"], dtype=float)
     N = len(intf)
@@ -590,13 +711,16 @@ def extract_hops(weight_results: Dict, load_dir=None, h5_file=None, orders: Opti
     wk, _ = path_ensemble_weights(D)
     edges = None if edges is None else np.asarray(edges, dtype=float)
     nb = 0 if edges is None else len(edges) - 1
+    mode = f"{side}/{excursions}"
 
     cache = {}
     if cache_file is not None and not recompute and Path(cache_file).exists():
         try:
             c = np.load(cache_file)
             c_edges = c["edges"]
-            same = (np.allclose(c["interfaces"], intf) and len(c_edges) == (0 if edges is None else len(edges))
+            c_mode = str(c["mode"]) if "mode" in c.files else "A/forward"
+            same = (c_mode == mode and np.allclose(c["interfaces"], intf)
+                    and len(c_edges) == (0 if edges is None else len(edges))
                     and (edges is None or np.allclose(c_edges, edges)))
             if same:
                 hop_start = np.searchsorted(c["hop_pnr"], c["path_pnr"], side="left")
@@ -614,7 +738,7 @@ def extract_hops(weight_results: Dict, load_dir=None, h5_file=None, orders: Opti
     for n, pn in enumerate(pnrs):
         if not np.any(wk[n] != 0):
             continue
-        if (a_lab[n], b_lab[n]) == (1, 0):
+        if (a_lab[n], b_lab[n]) == (1, 0) and not both:
             status[n] = _LABEL10
             continue
         hit = cache.get(int(pn))
@@ -629,6 +753,12 @@ def extract_hops(weight_results: Dict, load_dir=None, h5_file=None, orders: Opti
     if todo and orders is None:
         source = OrderSource(load_dir=load_dir, h5_file=h5_file)
         get = source.get
+    if side == "B" and get is not None:
+        raw_get = get
+
+        def get(pn):
+            o = raw_get(pn)
+            return None if o is None else -np.asarray(o, dtype=float)
     progress = progress_factory(pnrs[todo]) if (progress_factory and todo) else None
     try:
         for step, n in enumerate(todo):
@@ -636,7 +766,7 @@ def extract_hops(weight_results: Dict, load_dir=None, h5_file=None, orders: Opti
             if order is None:
                 status[n], per_row[n] = _MISSING, None
             else:
-                status[n], per_row[n] = _hops_of_path(order, intf, a_lab[n], b_lab[n], edges)
+                status[n], per_row[n] = _hops_of_path(order, intf, a_lab[n], b_lab[n], edges, both)
                 cache[int(pnrs[n])] = (status[n], per_row[n])
             if progress is not None:
                 progress(step)
@@ -653,7 +783,7 @@ def extract_hops(weight_results: Dict, load_dir=None, h5_file=None, orders: Opti
                  path_status=np.array([cache[pn][0] for pn in keys], dtype=int),
                  hop_pnr=np.array([pn for pn, _ in hop_rows], dtype=np.int64),
                  counts=np.array([h[6] for _, h in hop_rows], dtype=float).reshape(len(hop_rows), nb),
-                 interfaces=intf, edges=np.zeros(0) if edges is None else edges, **arrays)
+                 interfaces=intf, edges=np.zeros(0) if edges is None else edges, mode=mode, **arrays)
 
     rows = [(n, h) for n in range(len(pnrs)) if per_row[n] for h in per_row[n]]
     H = {"row": np.array([n for n, _ in rows], dtype=int)}
@@ -663,6 +793,8 @@ def extract_hops(weight_results: Dict, load_dir=None, h5_file=None, orders: Opti
         H[k] = np.array([h[j] for _, h in rows], dtype=dtype)
     H["counts"] = (np.array([h[6] for _, h in rows], dtype=float).reshape(len(rows), nb)
                    if edges is not None else None)
+    if side == "B" and H["counts"] is not None:
+        H["counts"] = H["counts"][:, ::-1].copy()   # mirrored bins back to the original lambda order
 
     a, b = H["a"], H["b"]
     direction = np.where((b > a) | ((a == 0) & (b == 0)), 1, -1)
@@ -678,11 +810,21 @@ def extract_hops(weight_results: Dict, load_dir=None, h5_file=None, orders: Opti
             state[i] = state_of(a[i], direction[i], N)
             endst[i] = end_state(b[i], direction[i], N)
     H["state"], H["end_state"] = state, endst
-    # window e = ensemble e + 1 holds a hop iff min(a, b) <= e <= max(a, b)
-    e_idx = np.arange(N - 1)
-    H["member"] = ((e_idx[None, :] >= np.minimum(a, b)[:, None])
-                   & (e_idx[None, :] <= np.maximum(a, b)[:, None]))
-    H["edges"] = edges
+    # window e = ensemble e + 1 (middle interface lambda_e) holds a hop iff min(a, b) <= e <= max(a, b).
+    # Mirrored, the window of ensemble pe has middle interface N - pe: the windows have middle
+    # interfaces 1 .. N-1, and the [0+]-like window at the (mirrored) state itself does not exist.
+    mid = np.arange(N - 1) if side == "A" else np.arange(1, N)
+    H["member"] = ((mid[None, :] >= np.minimum(a, b)[:, None])
+                   & (mid[None, :] <= np.maximum(a, b)[:, None]))
+    # start / end turn and direction in the original interface numbering (side B: unmirrored)
+    if side == "A":
+        H["a_orig"], H["b_orig"], H["dir_orig"] = a.copy(), b.copy(), direction.copy()
+    else:
+        H["a_orig"] = np.where(a >= 0, N - 1 - a, a)
+        H["b_orig"] = np.where(b >= 0, N - 1 - b, b)
+        H["dir_orig"] = -direction
+    H["edges"] = edges_out
+    H["side"] = side
     H["stats"] = {"read": len(todo), "cached": n_cached,
                   "missing": int(np.sum(status == _MISSING)), "nolabel": int(np.sum(status == _NOLABEL)),
                   "label10": int(np.sum(status == _LABEL10))}
@@ -699,6 +841,10 @@ def solve_rpe(weight_results: Dict, hops: Dict, n_rows: Optional[int] = None,
     prefix when the simulation has lm1, else 1); ``init``, an RPE of a
     shorter prefix, warm-starts WHAM.
     """
+    side = hops.get("side", "A")
+    if side == "B":
+        weight_results = mirror_weight_results(weight_results)
+        xi = 1.0
     D = weight_results["path_data"]
     intf = np.asarray(weight_results["interfaces"], dtype=float)
     N = len(intf)
@@ -713,7 +859,8 @@ def solve_rpe(weight_results: Dict, hops: Dict, n_rows: Optional[int] = None,
 
     m = int(np.searchsorted(hops["row"], n_rows))      # hops are sorted by row
     H = {k: hops[k][:m] for k in ("row", "pnr", "a", "b", "s", "e", "reach", "companion",
-                                  "dir", "state", "end_state")}
+                                  "dir", "state", "end_state", "a_orig", "b_orig", "dir_orig")
+         if k in hops}
     a, b, comp, direction, state = H["a"], H["b"], H["companion"], H["dir"], H["state"]
     member = hops["member"][:m]
     wh = wk[H["row"]][:, 1:]
@@ -754,11 +901,79 @@ def solve_rpe(weight_results: Dict, hops: Dict, n_rows: Optional[int] = None,
             "paths labelled 1 -> 0 (weighted via their 0 -> 1 twin)": st["label10"],
             "MC weight outside the hop's windows (dropped)": n_outside}
     counts = None if hops.get("counts") is None else hops["counts"][:m]
-    return StapleRPE(intf, H, class_P, p, xi, lm1, info, counts=counts, edges=hops.get("edges"))
+    return StapleRPE(intf, H, class_P, p, xi, lm1, info, counts=counts, edges=hops.get("edges"), side=side)
+
+
+def equilibrium_profile(rpe_A: StapleRPE, rpe_B: StapleRPE) -> Dict:
+    """
+    Equilibrium profiles from the A- and B-conditional RPEs (same edges).
+
+    In a long equilibrium trajectory A -> B and B -> A events alternate, and
+    both RPEs are normalised per event, so the equilibrium time density is
+    their sum, ``rho_eq = rho_A + rho_B`` (frames per A -> B -> A cycle per
+    unit lambda), with no flux or dwell time needed. The B side only holds
+    exits from B that reach lambda_{N-2} (no ensemble samples the others,
+    nor the inside of B), so rho_eq, F and the committor are NaN in bins
+    reaching above lambda_{N-2}. The transition-path densities are complete
+    everywhere: every B -> A transition path passes lambda_{N-2}.
+
+    Returns 'centers', 'valid' (bins below lambda_{N-2}), 'rho_eq', 'F'
+    (= -ln(rho_eq / max), kT), 'committor' (equilibrium committor to B),
+    'rho_AB' and 'rho_BA' (transition-path densities per event; equal for
+    time-reversible dynamics), and the mean transition path times 'tp_AB',
+    'tp_BA' (frames).
+    """
+    pa, pb = rpe_A.profile(), rpe_B.profile()
+    if not np.allclose(pa["edges"], pb["edges"]):
+        raise ValueError("the two RPEs have different edges")
+    dx = np.diff(pa["edges"])
+    valid = pa["edges"][1:] <= rpe_A.interfaces[-2] + 1e-12 * np.abs(rpe_A.interfaces[-2])
+    w = np.where(valid, pa["w"] + pb["w"], np.nan)
+    rho = w / dx
+    with np.errstate(divide="ignore", invalid="ignore"):
+        F = -np.log(rho / np.nanmax(rho))
+        q = np.where(w > 0, (pa["wq"] + pb["wq"]) / w, np.nan)
+    return {"edges": pa["edges"], "centers": pa["centers"], "valid": valid, "rho_eq": rho, "F": F, "committor": q,
+            "rho_A": pa["rho"], "rho_B": pb["rho"],
+            "rho_AB": pa["rho_reactive"], "rho_BA": pb["rho_reactive"],
+            "tp_AB": rpe_A.tp_frames, "tp_BA": rpe_B.tp_frames}
+
+
+def equilibrium_histogram(rpe_A: StapleRPE, rpe_B: StapleRPE, source: OrderSource, bins, cols=(0,),
+                          cv=None, range=None) -> Dict:
+    """
+    Equilibrium histograms in any CV(s) from the A- and B-conditional RPEs.
+
+    As :func:`equilibrium_profile`, but reading the trajectories, so the
+    CVs can be any order.txt columns or ``cv(order)``. Only frames with
+    order parameter <= lambda_{N-2} are used: the B side lacks the exits
+    from B that return before lambda_{N-2}, which can lie anywhere in
+    other CVs, so the result is the equilibrium distribution of the
+    region lambda <= lambda_{N-2}.
+
+    Returns 'edges', 'centers', 'rho_eq' (frames per A -> B -> A cycle per
+    unit CV), 'F' (kT), 'committor' (to B), 'rho_A', 'rho_B', 'rho_AB',
+    'rho_BA' (transition-path densities, equal for time-reversible
+    dynamics) and 'lam_max'.
+    """
+    lam_max = float(rpe_A.interfaces[-2])
+    ha = rpe_A.histogram(source, bins, cols=cols, cv=cv, range=range, lam_max=lam_max)
+    edges = ha["edges"]
+    hb = rpe_B.histogram(source, edges if np.ndim(edges[0]) == 0 else list(edges), cols=cols, cv=cv,
+                         lam_max=lam_max)
+    rho = ha["rho"] + hb["rho"]
+    qa = np.nan_to_num(ha["committor"]) * ha["rho"]
+    qb = np.nan_to_num(hb["committor"]) * hb["rho"]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        F = -np.log(rho / rho.max())
+        q = np.where(rho > 0, (qa + qb) / rho, np.nan)
+    return {"edges": edges, "centers": ha["centers"], "rho_eq": rho, "F": F, "committor": q,
+            "rho_A": ha["rho"], "rho_B": hb["rho"], "rho_AB": ha["rho_reactive"], "rho_BA": hb["rho_reactive"],
+            "lam_max": lam_max}
 
 
 def staple_rpe(weight_results: Dict, load_dir=None, h5_file=None, orders: Optional[Dict] = None,
-               verbose: bool = False, edges=None) -> StapleRPE:
+               verbose: bool = False, edges=None, side: str = "A") -> StapleRPE:
     """
     Reweighted path ensemble of a StapleTIS simulation.
 
@@ -773,6 +988,8 @@ def staple_rpe(weight_results: Dict, load_dir=None, h5_file=None, orders: Option
         ``{pnr: (n_frames, n_op)}`` already in memory, used instead.
     edges : array, optional
         Bin edges for :meth:`StapleRPE.profile`.
+    side : 'A' or 'B'
+        A-conditional (trajectories that last left A) or B-conditional RPE.
 
     Returns
     -------
@@ -791,9 +1008,10 @@ def staple_rpe(weight_results: Dict, load_dir=None, h5_file=None, orders: Option
     This is :func:`extract_hops` followed by :func:`solve_rpe`; call those
     directly for running estimates.
     """
-    hops = extract_hops(weight_results, load_dir=load_dir, h5_file=h5_file, orders=orders, edges=edges)
+    hops = extract_hops(weight_results, load_dir=load_dir, h5_file=h5_file, orders=orders, edges=edges,
+                        side=side)
     lm1 = weight_results.get("lm1")
-    xi = compute_xi(weight_results["path_data"]) if lm1 is not None else 1.0
+    xi = compute_xi(weight_results["path_data"]) if (lm1 is not None and side == "A") else 1.0
     rpe = solve_rpe(weight_results, hops, xi=xi)
     if verbose:
         print(rpe.summary())
@@ -802,11 +1020,20 @@ def staple_rpe(weight_results: Dict, load_dir=None, h5_file=None, orders: Option
 
 # --------------------------------------------------------------------------- running estimates
 RPE_RATE_LABELS = ("Pcross", "MFPT_AB", "Rate", "Flux")
+RPE_B_LABELS = ("P_BA_cond", "TPT_AB", "TPT_BA")    # P_BA_cond = P(lambda_A | lambda_{N-2}, from B)
+
+
+def _solve_quiet(weight_results, hops, n_rows, xi, init):
+    try:
+        with np.errstate(all="ignore"):
+            return solve_rpe(weight_results, hops, n_rows=int(n_rows), xi=xi, init=init)
+    except (np.linalg.LinAlgError, ValueError):
+        return None
 
 
 def running_rpe(weight_results: Dict, hops: Dict, rows, lambdas=None,
                 xi_running: Optional[np.ndarray] = None, time_fac: float = 1.0,
-                progress=None) -> Dict[str, np.ndarray]:
+                progress=None, hops_B: Optional[Dict] = None) -> Dict[str, np.ndarray]:
     """
     RPE (WHAM) estimates for every prefix size in ``rows``, for block errors.
 
@@ -817,42 +1044,48 @@ def running_rpe(weight_results: Dict, hops: Dict, rows, lambdas=None,
     rows : array of int
         Prefix sizes (e.g. :func:`inftools.istar.running.snapshot_rows`).
     lambdas : array, optional
-        Where to evaluate the continuous P_A(lambda).
+        Where to evaluate the continuous P_A(lambda) (and P_B(lambda)).
     xi_running : array, optional
         lm1 correction per prefix (``compute_xi_running``); default 1.
     time_fac : float
-        Time per frame for MFPT, rate and flux.
+        Time per frame for MFPT, rate, flux and transition path times.
     progress : callable, optional
         Called with the snapshot index after every snapshot.
+    hops_B : dict, optional
+        B-side hops (``extract_hops(..., side='B')``, same edges): adds the
+        B -> A quantities, the equilibrium profiles and the time-reversal
+        check.
 
     Returns
     -------
     dict with 'cycles' (n,), 'pcross' (n, N) = P_A(lambda_i),
     'rates' (n, 4) = RPE_RATE_LABELS, 'pcurve' (n, len(lambdas)) and, with
     edges, 'prob' (n, n_bins) normalised density and 'committor' (n, n_bins).
+    With hops_B also 'pcross_B' (n, N) = P_B(lambda_i | lambda_{N-2}),
+    'pcurve_B', 'rates_B' (n, 3) = RPE_B_LABELS, and with edges 'prob_eq',
+    'committor_eq' (NaN above lambda_{N-2}) and 'tr_ratio' (rho_AB /
+    rho_BA, 1 for time-reversible dynamics).
     """
     rows = np.asarray(rows, dtype=np.intp)
     intf = np.asarray(weight_results["interfaces"], dtype=float)
     lambdas = np.zeros(0) if lambdas is None else np.asarray(lambdas, dtype=float)
     nb = 0 if hops.get("edges") is None else len(hops["edges"]) - 1
     n = len(rows)
-    out = {"cycles": rows.copy(),
-           "pcross": np.full((n, len(intf)), np.nan),
-           "rates": np.full((n, len(RPE_RATE_LABELS)), np.nan),
-           "pcurve": np.full((n, len(lambdas)), np.nan),
-           "prob": np.full((n, nb), np.nan),
-           "committor": np.full((n, nb), np.nan)}
-    prev = None
+    full = lambda m: np.full((n, m), np.nan)  # noqa: E731
+    out = {"cycles": rows.copy(), "pcross": full(len(intf)), "rates": full(len(RPE_RATE_LABELS)),
+           "pcurve": full(len(lambdas)), "prob": full(nb), "committor": full(nb)}
+    if hops_B is not None:
+        out.update({"pcross_B": full(len(intf)), "pcurve_B": full(len(lambdas)),
+                    "rates_B": full(len(RPE_B_LABELS)), "prob_eq": full(nb),
+                    "committor_eq": full(nb), "tr_ratio": full(nb)})
+    lam_all = np.concatenate([intf, lambdas])
+    prev = prev_B = None
     for i, n_rows in enumerate(rows):
         xi = 1.0 if xi_running is None else float(xi_running[n_rows - 1])
-        try:
-            with np.errstate(all="ignore"):
-                r = solve_rpe(weight_results, hops, n_rows=int(n_rows), xi=xi, init=prev)
-        except (np.linalg.LinAlgError, ValueError):
-            r = None
-        if r is not None and np.isfinite(xi) and xi > 0:
+        r = _solve_quiet(weight_results, hops, n_rows, xi, prev) if (np.isfinite(xi) and xi > 0) else None
+        if r is not None:
             prev = r
-            pc = r.pcross_curve(np.concatenate([intf, lambdas]))
+            pc = r.pcross_curve(lam_all)
             out["pcross"][i] = pc[:len(intf)]
             out["pcurve"][i] = pc[len(intf):]
             mfpt = np.float64(r.mfpt_frames * time_fac)
@@ -865,6 +1098,22 @@ def running_rpe(weight_results: Dict, hops: Dict, rows, lambdas=None,
                     prof = r.profile()
                 out["prob"][i] = prof["prob"]
                 out["committor"][i] = prof["committor"]
+        if hops_B is not None:
+            rB = _solve_quiet(weight_results, hops_B, n_rows, 1.0, prev_B)
+            if rB is not None:
+                prev_B = rB
+                pc = rB.pcross_curve(lam_all)
+                out["pcross_B"][i] = pc[:len(intf)]
+                out["pcurve_B"][i] = pc[len(intf):]
+                ok = rB.pcross > 0 and r is not None and r.pcross > 0
+                out["rates_B"][i] = [rB.pcross, r.tp_frames * time_fac if ok else np.nan,
+                                     rB.tp_frames * time_fac if ok else np.nan]
+                if nb and r is not None:
+                    with np.errstate(all="ignore"):
+                        eq = equilibrium_profile(r, rB)
+                        out["prob_eq"][i] = eq["rho_eq"] / np.nansum(eq["rho_eq"] * np.diff(eq["edges"]))
+                        out["committor_eq"][i] = eq["committor"]
+                        out["tr_ratio"][i] = eq["rho_AB"] / eq["rho_BA"]
         if progress is not None:
             progress(i)
     return out
