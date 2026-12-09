@@ -675,7 +675,7 @@ def error_analysis_staple(
                 f"\n    Rates (time in {unit}; _nb = tau2 only, not balanced):\n"
                 f"    ---------------------------------------------------\n"
                 + "\n".join(rows)
-                + f"\n    1/MFPT_AB    : {1 / best_rate[2]:>13.6e}  (should match Rate)"
+                + "\n    (MFPT_AB = 1 / Rate)"
                 + (f"\n    xi (lm1)     : {xi_full[nskip_arr[-1] - 1]:.6g}" if xi_full is not None else "")
                 + "\n"
             )

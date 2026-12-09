@@ -7,7 +7,8 @@ infretis.toml, archive.h5), made with infretis/examples/staple_interface_optimum
 references come from that example (exact_ref.py, systems.py; set INFRETIS_EXAMPLE) and
 from the optimalrcs exact committors (set OPTIMALRCS_EXACT). Hops are cached in --cache.
 
-Writes rpe_hops.png, rpe_wham.png and rpe_validation.png next to this script.
+Writes rpe_hops.png, rpe_wham.png, rpe_validation.png and rpe_fpt.png next to this script.
+rpe_fpt.png compares with brute-force MD of the same 1D dynamics (cached in --cache).
 """
 import argparse
 import contextlib
@@ -243,6 +244,157 @@ def fig_validation(simroot, cache):
     plt.close(fig)
 
 
+# ----------------------------------------------------------------------------- figure 4
+def _integrator(sysd, rng):
+    """The example's dynamics, vectorised over walkers (walls, two bumps; overdamped or BAOAB)."""
+    dt, g, kT, m = sysd["dt"], sysd["gamma"], sysd["kT"], sysd.get("mass", 1.0)
+    pk = sysd["potential_kwargs"]
+
+    def force(x):
+        out = np.where(x < pk["left"], -pk["k"] * (x - pk["left"]), 0.0)
+        out = np.where(x > pk["right"], -pk["k"] * (x - pk["right"]), out)
+        if sysd["potential"] == "two_bumps":
+            c = 2 * np.pi / pk["w"]
+            out = np.where((x >= pk["a"]) & (x <= pk["b"]), -0.5 * pk["h"] * c * np.sin(c * (x - pk["a"])), out)
+        return out
+
+    lgv = sysd["integrator"] != "overdamped"
+    c1 = np.exp(-g * dt)
+    sv, s_od = np.sqrt(kT / m * (1 - c1 * c1)), np.sqrt(2 * kT * dt / (m * g))
+
+    def step(x, v):
+        if lgv:
+            v = v + 0.5 * dt * force(x) / m
+            x = x + 0.5 * dt * v
+            v = c1 * v + sv * rng.standard_normal(len(x))
+            x = x + 0.5 * dt * v
+            v = v + 0.5 * dt * force(x) / m
+        else:
+            x = x + dt / (m * g) * force(x) + s_od * rng.standard_normal(len(x))
+        return x, v
+    return step, lgv
+
+
+def md_reference(run, intf, cache, n_fpt=20000, walkers=40, steps=125000):
+    """Brute-force MD: A -> B first-passage times from the first frame in A, and hops of free MD."""
+    f = Path(cache) / f"md_{run}.npz"
+    if f.exists():
+        z = np.load(f)
+        return z["fpt"], z["hops"]
+    sys.path.insert(0, EXAMPLE)
+    from systems import SYSTEMS
+    sysd = SYSTEMS[RUNS[run][0]]
+    rng = np.random.default_rng(0)
+    step, lgv = _integrator(sysd, rng)
+    A, B, kT = sysd["A"], sysd["B"], sysd["kT"]
+    x = np.full(n_fpt, A - 1e-12)
+    v = -np.sqrt(kT) * np.sqrt(-2 * np.log(rng.random(n_fpt))) if lgv else np.zeros(n_fpt)  # flux-weighted entry
+    t, idx, k = np.zeros(n_fpt), np.arange(n_fpt), 0
+    while idx.size:
+        k += 1
+        x[idx], v[idx] = step(x[idx], v[idx])
+        hit = x[idx] >= B
+        t[idx[hit]] = k
+        idx = idx[~hit]
+    x = rng.uniform(A, B, walkers)
+    v = rng.normal(0, np.sqrt(kT), walkers)
+    traj = np.empty((steps, walkers))
+    for k in range(steps):
+        x, v = step(x, v)
+        traj[k] = x
+    hops = np.array([(a, b, e - s) for w in range(walkers) for a, b, s, e in hop_sequence(traj[:, w], intf)])
+    np.savez(f, fpt=t, hops=hops)
+    return t, hops
+
+
+def fig_fpt(simroot, cache, n_samples=50000):
+    fig, axes = plt.subplots(len(RUNS), 3, figsize=(14, 3.4 * len(RUNS)))
+    summary = {}
+    for row, (run, (_, _, label)) in zip(axes, RUNS.items()):
+        rs = []
+        for d in sorted(glob.glob(f"{simroot}/{run}/s*")):
+            if os.path.exists(f"{d}/archive.h5"):
+                wr = load(d)
+                rs.append(solve_rpe(wr, hops(wr, d, cache, f"{run}_{Path(d).name}", "A")))
+        intf, N = rs[0].interfaces, rs[0].N
+        md_t, md_h = md_reference(run, intf, cache)
+        fp = [r.fpt(n_samples=n_samples, seed=i) for i, r in enumerate(rs)]
+        means = np.array([f["mean"] for f in fp])
+        cvs = np.array([f["cv"] for f in fp])
+        sem = lambda a: a.std(ddof=1) / np.sqrt(len(a))  # noqa: E731
+        summary[run] = dict(mean=means.mean(), mean_err=sem(means), cv=cvs.mean(), cv_err=sem(cvs),
+                            md_mean=md_t.mean(), md_mean_err=md_t.std() / np.sqrt(len(md_t)),
+                            md_cv=md_t.std() / md_t.mean())
+        # survival
+        ax = row[0]
+        tg = np.linspace(0, np.quantile(md_t, 0.999), 300)
+        S = np.array([[np.mean(f["samples"] > x) for x in tg] for f in fp])
+        m, e = S.mean(0), S.std(0, ddof=1) / np.sqrt(len(S))
+        ax.plot(tg, m, color="C0", label=f"RPE chain ({len(rs)} runs)")
+        ax.fill_between(tg, m - e, m + e, color="C0", alpha=0.3, lw=0)
+        ax.plot(tg, [np.mean(md_t > x) for x in tg], "k--", lw=1, label=f"MD ({len(md_t)} walkers)")
+        ax.plot(tg, np.exp(-tg / md_t.mean()), ":", color="0.5", label="exp(-t / MFPT$_{MD}$)")
+        ax.set_yscale("log")
+        ax.set_ylim(1e-3, 1.2)
+        ax.set_xlabel("t (frames)")
+        ax.set_ylabel(label + "\n\nP(FPT > t)")
+        s_ = summary[run]
+        ax.set_title(f"MFPT {s_['mean']:.0f} $\\pm$ {s_['mean_err']:.0f} (RPE) vs {s_['md_mean']:.0f} $\\pm$ "
+                     f"{s_['md_mean_err']:.0f} (MD)\nCV {s_['cv']:.3f} $\\pm$ {s_['cv_err']:.3f} vs {s_['md_cv']:.3f}",
+                     fontsize=9)
+        ax.legend(fontsize=7, frameon=False)
+        # shape: distribution of ln(t / mean)
+        ax = row[1]
+        bins = np.linspace(-6, 2.5, 60)
+        H = np.array([np.histogram(np.log(f["samples"] / f["mean"]), bins=bins, density=True)[0] for f in fp])
+        c = 0.5 * (bins[1:] + bins[:-1])
+        m, e = H.mean(0), H.std(0, ddof=1) / np.sqrt(len(H))
+        ax.plot(c, m, color="C0", label="RPE chain")
+        ax.fill_between(c, m - e, m + e, color="C0", alpha=0.3, lw=0)
+        ax.plot(c, np.histogram(np.log(md_t / md_t.mean()), bins=bins, density=True)[0], "k--", lw=1, label="MD")
+        y = np.exp(c)
+        ax.plot(c, y * np.exp(-y), ":", color="0.5", label="exponential")
+        ax.set_xlabel(r"$\ln(t\,/\,\mathrm{MFPT})$")
+        ax.set_ylabel("density")
+        ax.legend(fontsize=7, frameon=False)
+        # hop durations of three classes
+        ax = row[2]
+        mid = (N - 1) // 2
+        classes = [((0, 1), "[0$\\to$] (leaving A)"), ((mid, 1), f"min-turn {mid}, heading right"),
+                   ((mid + 1, -1), f"max-turn {mid + 1}, heading left")]
+        ma, mb, ml = md_h[:, 0], md_h[:, 1], md_h[:, 2].astype(float)
+        mdir = np.where((mb > ma) | ((ma == 0) & (mb == 0)), 1, -1)
+        # durations are whole frames: bin edges at half-integers, roughly log-spaced
+        eL = np.unique(np.floor(np.logspace(0, np.log10(max(ml.max(), 2)) + 0.01, 50))) + 0.5
+        eL = np.r_[0.5, eL[eL > 0.5]]
+        dlog = np.diff(np.log10(eL))
+        cc = 0.5 * (np.log10(eL[1:]) + np.log10(eL[:-1]))
+
+        def dens(Lv, w=None):
+            h_, _ = np.histogram(Lv, bins=eL, weights=w)
+            return h_ / h_.sum() / dlog
+        for (cls, name), col in zip(classes, ("C0", "C1", "C2")):
+            Hs = []
+            for r in rs:
+                h_ = r.hops
+                m_ = (h_["a"] == cls[0]) & (h_["dir"] == cls[1]) & (h_["state"] > 0) & ~h_["companion"]
+                Ls = np.maximum(h_["e"][m_] - h_["s"][m_], 1)
+                Hs.append(dens(Ls, h_["W"][m_]))
+            Hs = np.array(Hs)
+            ax.plot(cc, Hs.mean(0), color=col, label=name)
+            ax.fill_between(cc, Hs.mean(0) - Hs.std(0, ddof=1) / np.sqrt(len(Hs)),
+                            Hs.mean(0) + Hs.std(0, ddof=1) / np.sqrt(len(Hs)), color=col, alpha=0.3, lw=0)
+            mm = (ma == cls[0]) & (mdir == cls[1])
+            ax.plot(cc, dens(np.maximum(ml[mm], 1)), "--", color=col, lw=1.2)
+        ax.set_xlabel(r"$\log_{10}$ hop duration (frames)")
+        ax.set_ylabel("density per decade\n(solid: WHAM-weighted hops, dashed: MD)")
+        ax.legend(fontsize=7, frameon=False)
+    fig.tight_layout()
+    fig.savefig(HERE / "rpe_fpt.png", dpi=130)
+    plt.close(fig)
+    return summary
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("simroot")
@@ -252,3 +404,5 @@ if __name__ == "__main__":
     fig_hops(args.simroot)
     fig_wham(args.simroot, args.cache)
     fig_validation(args.simroot, args.cache)
+    for run, v in fig_fpt(args.simroot, args.cache).items():
+        print(run, {k: round(float(x), 4) for k, x in v.items()})

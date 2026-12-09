@@ -53,13 +53,19 @@ def msm_from_weights(w_path: Dict[int, np.ndarray], verbose: bool = False):
 
 
 def global_pcross(M: np.ndarray) -> float:
-    """Crossing probability P(lambda_{N-1} | lambda_0) of an iSTAR MSM, NaN if it cannot be solved."""
-    try:
-        with _maybe_quiet(False):
-            _, _, y1, _ = global_pcross_msm_star(M)
-    except (np.linalg.LinAlgError, ValueError):
+    """
+    Crossing probability P(lambda_{N-1} | lambda_0) of an iSTAR MSM, NaN if it cannot be solved.
+
+    Same quantity as tistools' ``global_pcross_msm_star``, but solved without
+    subtractions (:func:`inftools.istar.rpe.absorbing_solve`): the plain solve
+    there returns round-off, or exactly 0, once P drops below ~1e-13.
+    """
+    from .rpe import absorbing_solve
+    M = np.asarray(M, dtype=float)
+    if len(M) < 3 or not np.all(np.isfinite(M)):
         return float("nan")
-    return float(y1[0][0])
+    T = np.arange(1, len(M) - 1)
+    return float(absorbing_solve(M, T, M[T, -1])[0])
 
 
 def compute_plocs(weight_results_or_table, n_rows: Optional[int] = None, n_int_max: Optional[int] = None,
@@ -203,36 +209,28 @@ def compute_rates(M: np.ndarray, p_tau: Dict[str, np.ndarray], pcross: float,
     if xi is not None and not (np.isfinite(xi) and xi > 0):
         return nan_out
 
-    taum_xi = p_tau['taum'].copy()
     tau_0m = p_tau['tau'][0, 0]
     if xi is not None:
-        taum_xi[0, 0] /= xi
         tau_0m /= xi
 
-    NS = len(M)
-    N = istar_n_interfaces(NS)
-    absor = [NS - 1]
-    kept = list(range(NS - 1))
     try:
+        # the excursion out of A ends in A or B: a well-conditioned solve
         tau_0p = mfpt_istar_balanced(M, p_tau)[2][0][0]
         tau_0p_nb = mfpt_istar(M, p_tau)[2][0][0]
-        _, _, _, h2 = mfpt_to_absorbing_staple_balanced(
-            M, p_tau['tau1'], taum_xi, p_tau['tau2'], absor, kept,
-            weights=p_tau.get('weights'), remove_initial_m=False)
-        _, _, _, h2_nb = mfpt_to_absorbing_staple(
-            M, construct_tau_matrix_staple(p_tau['tau1'], N),
-            construct_tau_matrix_staple(taum_xi, N),
-            construct_tau_matrix_staple(p_tau['tau2'], N),
-            absor, kept, remove_initial_m=False)
     except (np.linalg.LinAlgError, ValueError):
         return nan_out
 
     with np.errstate(divide="ignore", invalid="ignore"):
         flux = 1.0 / ((tau_0m + tau_0p) * time_fac)
         flux_nb = 1.0 / ((tau_0m + tau_0p_nb) * time_fac)
+        # MFPT_AB = 1 / rate holds exactly in this model (checked against the direct solve with only B
+        # absorbing, mfpt_to_absorbing_staple[_balanced], to all digits). The direct solve has a condition
+        # number ~ 1 / P_cross and returns round-off once P_cross < ~1e-13, while pcross here comes from
+        # the subtraction-free global_pcross.
+        mfpt, mfpt_nb = 1.0 / (flux * pcross), 1.0 / (flux_nb * pcross)
     return {
         "Flux": flux, "Flux_nb": flux_nb,
-        "MFPT_AB": h2[0][0] * time_fac, "MFPT_nb_AB": h2_nb[0][0] * time_fac,
+        "MFPT_AB": mfpt, "MFPT_nb_AB": mfpt_nb,
         "Rate": flux * pcross, "Rate_nb": flux_nb * pcross,
         "tau_0plus": tau_0p, "tau_0plus_nb": tau_0p_nb, "tau_0minus": tau_0m,
     }

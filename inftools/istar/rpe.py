@@ -93,7 +93,7 @@ from .reading import OrderSource, compute_xi, compute_xi_running
 from .weights import path_ensemble_weights
 
 __all__ = [
-    "turn_scan", "hop_sequence", "path_hops", "wham_class", "msm_matrix",
+    "turn_scan", "hop_sequence", "path_hops", "wham_class", "msm_matrix", "absorbing_solve",
     "StapleRPE", "extract_hops", "solve_rpe", "staple_rpe", "running_rpe",
     "mirror_weight_results", "equilibrium_profile", "equilibrium_histogram", "RPE_RATE_LABELS", "RPE_B_LABELS",
 ]
@@ -314,15 +314,58 @@ def end_state(b: int, direction: int, N: int) -> int:
     return state_of(b, -direction, N)
 
 
+def absorbing_solve(M: np.ndarray, T, rhs) -> np.ndarray:
+    """
+    Solve ``(I - M[T, T]) x = rhs`` for a Markov chain with transient states T.
+
+    M is (sub)stochastic with non-negative entries; the mass that leaves T
+    is absorbed. ``rhs`` (len(T),) or (len(T), m) must be non-negative.
+    Gaussian elimination in the GTH (Grassmann-Taksar-Heyman) form: every
+    pivot ``1 - Q_kk`` is formed as the sum of the outflows of k, so no
+    subtraction ever happens and the solution keeps full relative accuracy
+    however small it is. A plain ``solve`` loses everything once the result
+    drops below ~1e-13 of its largest entry (condition number ~ 1 / P_cross):
+    crossing probabilities of 1e-16 and below came out as round-off, and
+    the visit numbers (~1 / P_cross) with them.
+    States without any outflow are treated as absorbing.
+    """
+    M = np.asarray(M, dtype=float)
+    T = np.asarray(T, dtype=int)
+    Q = M[np.ix_(T, T)].copy()
+    out = np.ones(len(M), bool)
+    out[T] = False
+    e = M[np.ix_(T, np.flatnonzero(out))].sum(axis=1) if out.any() else np.zeros(len(T))
+    e += np.maximum(1.0 - M[T].sum(axis=1), 0.0)         # rows summing to < 1: the deficit is absorbed too
+    diag = np.diag(Q).copy()
+    dead = (e + Q.sum(axis=1) - diag) <= 0
+    e[dead] = 1.0                                        # no outflow at all: absorbed
+    Q[dead] = 0.0
+    B = np.array(rhs, dtype=float, copy=True)
+    vec = B.ndim == 1
+    if vec:
+        B = B[:, None]
+    n = len(T)
+    d = np.zeros(n)
+    for k in range(n):
+        d[k] = e[k] + Q[k, k + 1:].sum()                 # = 1 - Q_kk without subtraction
+        if k + 1 < n:
+            f = Q[k + 1:, k] / d[k]
+            Q[k + 1:, k + 1:] += np.outer(f, Q[k, k + 1:])
+            e[k + 1:] += f * e[k]
+            B[k + 1:] += np.outer(f, B[k])
+            Q[k + 1:, k] = 0.0
+    X = np.zeros_like(B)
+    for k in range(n - 1, -1, -1):
+        X[k] = (B[k] + Q[k, k + 1:] @ X[k + 1:]) / d[k]
+    return X[:, 0] if vec else X
+
+
 def visits_per_cycle(M: np.ndarray) -> np.ndarray:
     """Expected visits to each state per A -> B event, starting in [0-] (B counted once)."""
     NS = len(M)
     T = np.arange(NS - 1)
-    Q = M[np.ix_(T, T)]
-    e0 = np.zeros(NS - 1)
-    e0[0] = 1.0
-    nu = np.linalg.lstsq((np.eye(NS - 1) - Q).T, e0, rcond=None)[0]
-    return np.append(nu, 1.0)
+    G = absorbing_solve(M, T, np.eye(NS - 1))           # fundamental matrix, B absorbing
+    return np.append(G[0], 1.0)
 
 
 def committor_states(M: np.ndarray) -> np.ndarray:
@@ -331,8 +374,7 @@ def committor_states(M: np.ndarray) -> np.ndarray:
     T = np.arange(1, NS - 1)
     h = np.zeros(NS)
     h[-1] = 1.0
-    A = np.eye(len(T)) - M[np.ix_(T, T)]
-    h[T] = np.linalg.lstsq(A, M[T, -1], rcond=None)[0]
+    h[T] = absorbing_solve(M, T, M[T, -1])
     return h
 
 
@@ -430,10 +472,116 @@ class StapleRPE:
                     M[N - 1 + i, 0] = 1.0            # heading left: back to A
             # absorbing: [0-] (returned to A) and lambda; B cannot be reached without lambda <= lambda_B
             T = np.arange(1, NS)
-            Q = M[np.ix_(T, T)]
-            rhs = M[T, NS]
-            hT = np.linalg.lstsq(np.eye(len(T)) - Q, rhs, rcond=None)[0]
-            out[n] = hT[0]
+            out[n] = absorbing_solve(M, T, M[T, NS])[0]
+        return out
+
+    def hop_times(self) -> Dict:
+        """
+        Mean hop durations (frames), the path lengths of the semi-Markov MSM.
+
+        A hop runs from turn extremum to turn extremum, and the hops tile the
+        trajectory, so these need no tau1 / tau2 balancing. Within one
+        transition cell (a, b) every window holds the same hops, so the WHAM
+        weights are the pooled MC weights rescaled and 'tau_cell' is the
+        plain MC-weighted mean hop length of the cell; WHAM matters for the
+        weights between cells (p, nu), not within them.
+
+        Returns 'tau_cell' (N x N, original interface numbering; NaN for
+        cells without hops), 'p_cell' (the matching transition
+        probabilities), 'tau_state' (mean time spent per visit to each MSM
+        state, [0-] divided by xi), with ``sum(nu * tau_state) =
+        mfpt_frames``, and 'lengths' (every hop's duration e - s).
+        """
+        H = self.hops
+        L = (H["e"] - H["s"]).astype(float)
+        a = H.get("a_orig", H["a"])
+        b = H.get("b_orig", H["b"])
+        N, NS = self.N, len(self.nu)
+        tau_state = np.zeros(NS)
+        for st in range(NS):
+            m = H["state"] == st
+            tau_state[st] = np.sum(H["W"][m] * L[m])
+        tau_state[0] /= self.xi
+        tau_cell = np.full((N, N), np.nan)
+        p_cell = np.zeros((N, N))
+        ok = H["state"] > 0
+        for i in range(N):
+            for j in range(N):
+                m = ok & (a == i) & (b == j)
+                if m.any() and H["W"][m].sum() > 0:
+                    tau_cell[i, j] = np.sum(H["W"][m] * L[m]) / H["W"][m].sum()
+                    p_cell[i, j] = H["W"][m].sum()
+        return {"tau_cell": tau_cell, "p_cell": p_cell, "tau_state": tau_state, "lengths": L}
+
+    def _semi_markov(self):
+        """Hops as (state, weight, duration, next state); unsampled states follow M with duration 0."""
+        H = self.hops
+        use = (H["state"] >= 0) & (H["W"] > 0)
+        st = H["state"][use]
+        W = H["W"][use].astype(float)
+        L = (H["e"] - H["s"])[use].astype(float)
+        nxt = np.where(st == 0, 1, H["end_state"][use])       # [0-] -> [0->]
+        L = np.where(st == 0, L / self.xi, L)
+        NS = len(self.M)
+        have = np.bincount(st, weights=W, minlength=NS) > 0
+        extra = [(i, j, self.M[i, j]) for i in range(NS - 1) if not have[i]
+                 for j in np.flatnonzero(self.M[i] > 0)]
+        if extra:
+            ei, ej, ew = map(np.asarray, zip(*extra))
+            st, W, L, nxt = (np.r_[st, ei.astype(int)], np.r_[W, ew], np.r_[L, np.zeros(len(ei))],
+                             np.r_[nxt, ej.astype(int)])
+        return st, W, L, nxt
+
+    def fpt(self, n_samples: int = 0, start: Optional[int] = None, seed: Optional[int] = None) -> Dict:
+        """
+        First-passage time to the far state in the semi-Markov MSM (frames).
+
+        Each step draws a whole hop of the current state with its WHAM weight
+        W_s, so its duration and its destination come together; only the
+        memory loss at turns is assumed. Side A starts in [0-] (just entered
+        A), so the mean is ``mfpt_frames``; side B starts on leaving B (and
+        reaching lambda_{N-2}) and excludes the time in B.
+
+        Returns 'mean', 'var', 'std', 'cv' (std / mean, 1 for a Poisson
+        process) from the exact first and second moments, and with
+        n_samples > 0 'samples' drawn by walking the chain.
+        """
+        st, W, L, nxt = self._semi_markov()
+        NS = len(self.M)
+        start = (0 if self.side == "A" else 1) if start is None else int(start)
+        T = NS - 1                                  # transient states 0 .. NS-2, far state NS-1
+        P = np.zeros((NS, NS))
+        np.add.at(P, (st, nxt), W)
+        C = np.zeros((NS, NS))
+        np.add.at(C, (st, nxt), W * L)
+        a1 = np.bincount(st, weights=W * L, minlength=NS)
+        a2 = np.bincount(st, weights=W * L * L, minlength=NS)
+        Ts = np.arange(T)
+        m1 = absorbing_solve(P, Ts, a1[:T])
+        m2 = absorbing_solve(P, Ts, a2[:T] + 2 * C[:T, :T] @ m1)
+        mean, second = m1[start], m2[start]
+        var = max(second - mean ** 2, 0.0)
+        out = {"mean": float(mean), "var": float(var), "std": float(np.sqrt(var)),
+               "cv": float(np.sqrt(var) / mean) if mean > 0 else np.nan}
+        if n_samples > 0:
+            rng = np.random.default_rng(seed)
+            order = np.lexsort((np.arange(len(st)), st))
+            st, W, L, nxt = st[order], W[order], L[order], nxt[order]
+            tot = np.bincount(st, weights=W, minlength=NS)
+            cum = np.zeros(len(st))
+            for s_ in np.unique(st):
+                m = st == s_
+                cum[m] = np.cumsum(W[m]) / tot[s_]
+            key = st + np.minimum(cum, 1.0)          # sorted: state + cumulative weight in (0, 1]
+            state = np.full(n_samples, start)
+            t = np.zeros(n_samples)
+            active = np.flatnonzero(state != T)
+            while active.size:
+                k = np.searchsorted(key, state[active] + rng.random(active.size) * (1 - 1e-12) + 1e-15)
+                t[active] += L[k]
+                state[active] = nxt[k]
+                active = active[state[active] != T]
+            out["samples"] = t
         return out
 
     def class_pcross(self, a: int, direction: int, lambdas) -> np.ndarray:

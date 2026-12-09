@@ -23,6 +23,9 @@ def staple_rpe(
     col2: Annotated[Optional[int], typer.Option("-col2", help="Second column for a 2D histogram")] = None,
     bins: Annotated[int, typer.Option("-bins", help="Number of bins (per dimension)")] = 100,
     plot: Annotated[Optional[str], typer.Option("-plot", help="Save an overview figure (1D histograms)")] = None,
+    plotfpt: Annotated[Optional[str], typer.Option("-plotfpt", help="Save a figure of the first-passage-time distribution "
+                                                   "(A -> B; side B: from leaving B, without the time in B) and of the hop durations")] = None,
+    nfpt: Annotated[int, typer.Option("-nfpt", help="Number of first passages sampled for -plotfpt")] = 100000,
     overw: Annotated[bool, typer.Option("-O", help="Force overwriting of files")] = False,
 ):
     """Reweighted path ensemble (RPE) of a StapleTIS simulation.
@@ -58,7 +61,7 @@ def staple_rpe(
     root, ext = os.path.splitext(out)
     outW = {s: (f"{root}_{s}{ext}" if side == "both" else out) for s in sides}
 
-    for f in (*outW.values(), outP, outH, plot):
+    for f in (*outW.values(), outP, outH, plot, plotfpt):
         if f and not overw and os.path.exists(f):
             raise ValueError(f"Out file {f} exists! (use -O)")
 
@@ -70,6 +73,11 @@ def staple_rpe(
         print(rpe[s].summary())
         rpe[s].save_weights(outW[s])
         print(f"Hop weights (side {s}) saved to {outW[s]}.")
+    for s in sides:
+        f = rpe[s].fpt()
+        what = "A -> B (from entering A)" if s == "A" else "B -> A (from leaving B and reaching lambda_N-2)"
+        print(f"First passage {what}: mean {f['mean']:.6g} frames, std {f['std']:.6g}, "
+              f"CV {f['cv']:.3f} (1: single exponential)")
     if side == "both":
         tab, tba = rpe["A"].tp_frames, rpe["B"].tp_frames
         print(f"Mean transition path time: A -> B {tab:.6g}, B -> A {tba:.6g} frames "
@@ -141,3 +149,62 @@ def staple_rpe(
         fig.tight_layout()
         fig.savefig(plot, dpi=150)
         print(f"Figure saved to {plot}.")
+
+    if plotfpt:
+        _plot_fpt(plotfpt, rpe, sides, nfpt)
+        print(f"Figure saved to {plotfpt}.")
+
+
+def _plot_fpt(fname, rpe, sides, n):
+    """Survival and shape of the first-passage-time distribution, and hop durations of three classes."""
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    fig, ax = plt.subplots(1, 3, figsize=(14, 3.8))
+    for s, c in zip(sides, ("C0", "C1")):
+        r = rpe[s]
+        f = r.fpt(n_samples=n, seed=0)
+        t = np.sort(f["samples"])
+        lab = "A -> B" if s == "A" else "B -> A (from $\\lambda_{N-2}$)"
+        ax[0].plot(t, 1 - np.arange(len(t)) / len(t), color=c,
+                   label=f"{lab}: mean {f['mean']:.4g}, CV {f['cv']:.3f}")
+        ax[0].plot(t, np.exp(-t / f["mean"]), ":", color=c, lw=1)
+        bins = np.linspace(-6, 2.5, 60)
+        h, _ = np.histogram(np.log(t / f["mean"]), bins=bins, density=True)
+        cc = 0.5 * (bins[1:] + bins[:-1])
+        ax[1].plot(cc, h, color=c, label=lab)
+    y = np.exp(cc)
+    ax[1].plot(cc, y * np.exp(-y), ":", color="0.4", label="exponential")
+    ax[0].set_yscale("log")
+    ax[0].set_ylim(max(1.0 / n, 1e-4), 1.2)
+    ax[0].set_xlabel("t (frames)")
+    ax[0].set_ylabel("P(first passage > t)  (dotted: exponential)")
+    ax[1].set_xlabel(r"$\ln(t\,/\,\mathrm{MFPT})$")
+    ax[1].set_ylabel("density")
+    # hop durations: three classes of the first side, in the original interface numbering
+    r = rpe[sides[0]]
+    h = r.hops
+    a, d = h.get("a_orig", h["a"]), h.get("dir_orig", h["dir"])
+    N = r.N
+    mid = (N - 1) // 2
+    first = (0, 1) if r.side == "A" else (N - 1, -1)
+    classes = [(first, "leaving A" if r.side == "A" else "leaving B"),
+               ((mid, 1), f"min-turn {mid}, heading right"), ((mid + 1, -1), f"max-turn {mid + 1}, heading left")]
+    L = np.maximum(h["e"] - h["s"], 1)
+    eL = np.unique(np.floor(np.logspace(0, np.log10(max(L.max(), 2)) + 0.01, 50))) + 0.5
+    eL = np.r_[0.5, eL[eL > 0.5]]
+    cc = 0.5 * (np.log10(eL[1:]) + np.log10(eL[:-1]))
+    for (cls, name), c in zip(classes, ("C0", "C1", "C2")):
+        m = (a == cls[0]) & (d == cls[1]) & (h["state"] > 0) & ~h["companion"]
+        if not m.any() or h["W"][m].sum() == 0:
+            continue
+        hh, _ = np.histogram(L[m], bins=eL, weights=h["W"][m])
+        mean = np.sum(h["W"][m] * L[m]) / h["W"][m].sum()
+        ax[2].plot(cc, hh / hh.sum() / np.diff(np.log10(eL)), color=c, label=f"{name} (mean {mean:.4g})")
+    ax[2].set_xlabel(r"$\log_{10}$ hop duration (frames)")
+    ax[2].set_ylabel(f"density per decade (side {r.side}, WHAM weights)")
+    for x in ax:
+        x.legend(fontsize=7, frameon=False)
+    fig.tight_layout()
+    fig.savefig(fname, dpi=150)
+    plt.close(fig)

@@ -192,3 +192,59 @@ def test_equilibrium_histogram_matches_profile():
     np.testing.assert_allclose(hist["rho_BA"], prof["rho_BA"], atol=1e-12)
     # side B weights are written in the original interface numbering
     assert set(rB.hops["a_orig"][rB.hops["F"] > 0]) <= {1, 2, 3, 4}
+
+
+def test_hop_times_add_up_to_mfpt():
+    from inftools.istar.rpe import extract_hops, solve_rpe
+    wr, orders = _toy_weight_results()
+    r = solve_rpe(wr, extract_hops(wr, orders=orders))
+    t = r.hop_times()
+    assert np.sum(r.nu * t["tau_state"]) == pytest.approx(r.mfpt_frames)
+    assert np.all(t["tau_cell"][np.isfinite(t["tau_cell"])] > 0)
+
+
+def test_fpt_moments_and_samples():
+    from inftools.istar.rpe import extract_hops, solve_rpe
+    wr, orders = _toy_weight_results()
+    r = solve_rpe(wr, extract_hops(wr, orders=orders))
+    f = r.fpt(n_samples=40000, seed=1)
+    assert f["mean"] == pytest.approx(r.mfpt_frames)
+    x = f["samples"]
+    assert x.mean() == pytest.approx(f["mean"], rel=0.03)
+    assert x.var() == pytest.approx(f["var"], rel=0.06)
+
+
+def test_absorbing_solve_keeps_relative_accuracy():
+    mpmath = pytest.importorskip("mpmath")
+    from inftools.istar.rpe import absorbing_solve, committor_states, msm_matrix
+    rng = np.random.default_rng(4)
+    NS = 25
+    # birth-death-like chain with transient 1..NS-2, absorbing 0 and NS-1; forward step 1e-4
+    M = np.zeros((NS, NS))
+    M[0, 1] = 1.0
+    M[-1, 0] = 1.0
+    for i in range(1, NS - 1):
+        fwd = 1e-4 * rng.uniform(0.5, 2)
+        M[i, i + 1] = fwd
+        M[i, i - 1] = (1 - fwd) * rng.uniform(0.3, 0.9)
+        M[i, i] = 1 - fwd - M[i, i - 1]           # self-loop
+    h = committor_states(M)
+    mpmath.mp.dps = 50
+    T = list(range(1, NS - 1))
+    A = mpmath.matrix([[(1 if i == j else 0) - mpmath.mpf(M[i, j]) for j in T] for i in T])
+    b = mpmath.matrix([mpmath.mpf(M[i, -1]) for i in T])
+    ref = mpmath.lu_solve(A, b)
+    assert h[1] < 1e-80
+    np.testing.assert_allclose(h[1:-1], [float(x) for x in ref], rtol=1e-10)
+    # agrees with a plain solve on a well-conditioned chain
+    p = np.zeros((5, 5))
+    for i in range(4):                            # each direction of a turn row sums to 1
+        p[i, i + 1:] = rng.dirichlet(np.ones(4 - i))
+        if i > 0:
+            p[i, :i] = rng.dirichlet(np.ones(i))
+    p[0, 0] = 0.6
+    p[0, 1:] *= 0.4
+    M2 = msm_matrix(p)
+    T2 = np.arange(1, 8)
+    np.testing.assert_allclose(absorbing_solve(M2, T2, M2[T2, -1]),
+                               np.linalg.solve(np.eye(7) - M2[np.ix_(T2, T2)], M2[T2, -1]), rtol=1e-12)

@@ -35,6 +35,9 @@ inft staple_rpe -toml infretis.toml -data infretis_data.txt -h5 archive.h5 -plot
 # B side (-side B), or both sides plus the equilibrium F and committor in any column(s) (-side both)
 inft staple_rpe -h5 archive.h5 -side both -col 1 -col2 3 -plot rpe_eq.png
 
+# first-passage-time distribution (mean, std, CV) and hop durations
+inft staple_rpe -h5 archive.h5 -side both -plotfpt rpe_fpt.png
+
 # the same with error bars, including the B side and the equilibrium profiles
 inft error_analysis_staple <simdir> --wham -i 50        # archive.h5 is used when it exists
 ```
@@ -203,6 +206,63 @@ event a hop like $X$ occurs". Every frame of the hop gets that weight. Hence:
   estimate of the committor at each of its frames. The **conditional committor** is
   $\sum F h / \sum F$ per bin. $\sum F h$ per bin is the density on A→B transition paths, and
   $\sum_X F h |X|$ is the mean transition path time.
+
+**Path lengths** (`hop_times`). The RPE is a semi-Markov MSM whose step durations are the hop
+lengths:
+
+$$\text{MFPT}_{AB} = \sum_s \nu_s \tau_s, \qquad \tau_s = \sum_{X \in s} W_s(X)\,|X|.$$
+
+Nothing is cut away. Each stored path is read in full, and its overhangs are used to find where
+its turns complete, i.e. to label the hop $a\to b$. The overhang *frames* are not counted for
+this path because they belong to the neighbouring hops, which are sampled as other paths and get
+their own weights. tistools instead counts whole paths (`tau1`, `taum`, `tau2`) and has to
+balance `tau1`/`tau2` because neighbouring overhangs overlap; hops overlap nowhere.
+
+Within one transition cell $(a,b)$, every window holds the same hops: membership depends on
+$(a,b)$ only, and so does the WHAM denominator. The per-cell mean hop length is therefore the
+plain MC-weighted mean, identical to machine precision on the two-bump run. WHAM changes the
+weights *between* cells ($p$, $\nu$), not within them. Beyond the means, the hop lengths
+(`hop_times()["lengths"]`, weights `F`) give the whole distribution, e.g. of first-passage
+times.
+
+**First-passage-time distribution** (`fpt`). Walking the turn model hop by hop, with each step
+drawing a whole hop of the current state with weight $W_s$ (its duration and destination
+together), gives the distribution of A→B first-passage times. The first two moments are exact
+from
+
+$$m_1(s) = \sum_X W_s(X)\,[\,|X| + m_1(n_X)\,], \qquad m_2(s) = \sum_X W_s(X)\,[\,|X|^2 + 2|X|\,m_1(n_X) + m_2(n_X)\,],$$
+
+with $n_X$ the state the hop ends in; $m_1([0^-]) = $ MFPT$_{AB}$. `fpt(n_samples=...)` also
+returns samples of the full distribution. Only the memory loss at turns is assumed. The
+coefficient of variation (std/mean) tests whether the kinetics are single-exponential
+(CV = 1). Against 20 000 brute-force MD first passages of the same dynamics:
+
+![first-passage times](figures/rpe_fpt.png)
+
+| | MFPT RPE (runs) | MFPT MD | CV RPE | CV MD |
+|---|---|---|---|---|
+| two bumps | 6690 ± 148 (6) | 6494 ± 44 | 0.950 ± 0.002 | 0.948 |
+| flat | 3185 ± 50 (12) | 3154 ± 19 | 0.849 ± 0.002 | 0.850 |
+| Langevin flat | 7339 ± 160 (6) | 7095 ± 42 | 0.837 ± 0.002 | 0.836 |
+
+The shape of the distribution is reproduced to the third digit of the CV, including the
+missing short-time tail that makes it non-exponential: an A→B passage needs at least the
+transit time. The MFPTs agree to within 0.6–1.5σ; on two bumps the +3% is the same low
+$P_{AB}$ seen in the tistools MSM. The right-hand panels show the WHAM-weighted hop durations
+of three classes against the hops cut from free MD.
+
+**Very small crossing probabilities.** All solves on the chain (committor, visits, truncated
+chains, first-passage moments) use `absorbing_solve`. This is Gaussian elimination in the
+Grassmann–Taksar–Heyman form: every pivot $1-Q_{kk}$ is formed as the sum of the outflows of
+state $k$, so nothing is ever subtracted and the result keeps full *relative* accuracy at any
+magnitude. A plain `solve` has a condition number of about $1/P_{AB}$. Once $P_{AB}$ drops
+below ~1e−13 it returns round-off: values floating around 1e−16, exact zeros from tistools'
+`global_pcross_msm_star`, and negative MFPTs. RETIS never meets this, because its
+$P_A(\lambda)$ is a product of positive local crossing probabilities. For an MSM with turns
+that product becomes a linear system, and the GTH elimination is its subtraction-free
+equivalent. For a nearest-neighbour chain it reduces to the product formula. `inftools.istar.msm`
+uses the same solver for P_cross, and reports MFPT_AB = 1/Rate, which holds exactly in the
+model. It used to come from a second solve with the same conditioning problem.
 
 **Continuous crossing probability** (`pcross_curve`). For each λ, build the Markov model
 truncated at λ: a right-going hop with reach ≥ λ goes to an absorbing "λ reached" state, and all
